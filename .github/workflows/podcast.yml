@@ -45,10 +45,14 @@ jobs:
       PODCAST_PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
       PODCAST_EXECUTION: github
       NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
+      DEEPGRAM_VOICE_A: ${{ vars.DEEPGRAM_VOICE_A }}
+      DEEPGRAM_VOICE_B: ${{ vars.DEEPGRAM_VOICE_B }}
       FISH_AUDIO_API_KEY: ${{ secrets.FISH_AUDIO_API_KEY }}
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
-      TTS_PROVIDER: fish
+      TTS_PROVIDER: ${{ vars.TTS_PROVIDER || 'deepgram' }}
       FISH_AUDIO_MODEL: ${{ vars.FISH_AUDIO_MODEL || 's2.1-pro-free' }}
+      FISH_ALLOW_PAID: ${{ vars.FISH_ALLOW_PAID }}
       TWK_AUTOMATION_URL: ${{ secrets.TWK_AUTOMATION_URL }}
       AUTOMATION_INGEST_SECRET: ${{ secrets.AUTOMATION_INGEST_SECRET }}
     steps:
@@ -85,7 +89,7 @@ jobs:
 
       - name: Generate podcast episode
         run: |
-          args=(--provider fish)
+          args=(--provider "${TTS_PROVIDER:-deepgram}")
           if [[ "$PODCAST_PUBLISH" == "true" ]]; then
             args+=(--publish)
           else

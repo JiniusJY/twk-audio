@@ -1,7 +1,7 @@
 {
   "slug": "ep-nsa-classified-internal-network-nsanet-goes-down-campus-closed-to-most-staff",
-  "episodeNumber": 1,
-  "title": "Episode 1: NSA's PHP Problem: When Classified Networks Go Offline",
+  "episodeNumber": 2,
+  "title": "Episode 2: NSA's PHP Problem: When Classified Networks Go Offline",
   "description": "NSANet went dark and forced Fort Meade into code orange after a botched PHP patch. Jade and Alok dig into why AI-accelerated exploits are compressing patch windows, whether 'network of networks' redundancy actually held up, and what legacy infra teams everywhere can learn from it.",
   "publishedAt": "2026-11-18T13:09:10.142Z",
   "sources": [
@@ -15,7 +15,7 @@
     {
       "speaker": "A",
       "chapter": "01. Code Orange at Fort Meade",
-      "text": "Alok, quick question. What do the National Security Agency and your old college WordPress blog have in common?",
+      "text": "Alok, quick question. What do the National Security Agency and a forgotten small-business WordPress site have in common?",
       "citations": ["src-1"]
     },
     {
@@ -41,7 +41,7 @@
     },
     {
       "speaker": "B",
-      "text": "[laughing] 'Temporary degradation.' That's what I tell my wife when I brick the home router flashing custom firmware. Nobody puts Fort Meade on code orange for routine maintenance. What actually broke it?",
+      "text": "[laughing] 'Temporary degradation.' That's what you say when a firmware update bricks every router on the floor. Nobody puts Fort Meade on code orange for routine maintenance. What actually broke it?",
       "citations": []
     },
     {
@@ -199,12 +199,12 @@
     },
     {
       "speaker": "B",
-      "text": "[laughing] Fair. Next time I brick my home router, I'm telling my wife it's just compartmentalised Five Eyes redundancy.",
+      "text": "[laughing] Fair. Next time a deploy takes down staging, I'm calling it compartmentalised Five Eyes redundancy.",
       "citations": []
     },
     {
       "speaker": "A",
-      "text": "See how far that gets you, Alok. We'll leave it there for Episode 1.",
+      "text": "Try that line in the postmortem, Alok. We'll leave it there for Episode 2.",
       "citations": []
     }
   ]

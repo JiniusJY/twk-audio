@@ -4,7 +4,7 @@ Makes the "Listen" audio on [TechWhoKnows](https://techwhoknows.com) articles.
 
 When the site publishes a story it sends a `repository_dispatch` (`article-audio`) to this repo. A GitHub Actions job then asks the site which published stories have no current audio. It reads each one with [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), an open-weight speech model under the Apache 2.0 licence, using the British voice `bf_emma`. The audio is encoded as a mono 48 kbps MP3 and uploaded through a one-time signed URL.
 
-The hourly `cron` is only a backstop: GitHub often delays scheduled runs by 5 to 10 hours, so don't rely on it.
+The twice-daily `cron` is only a backstop: GitHub often delays scheduled runs by 5 to 10 hours, so don't rely on it.
 
 Nothing here decides what gets read. The site builds the text, keeps the audio manifests and serves the player, so changes to the reading rules happen in the main site repo. This repo only runs the voice model, and it is public so the runners are free.
 
@@ -23,7 +23,7 @@ node generate.mjs --sample "Nvidia reported revenue of 40 billion dollars." --vo
 
 Other options are `--shard 0/3` (split a backfill across parallel workers), `--max-minutes`, `--dtype` (default `fp32`, faster on CPU than `q8`) and `--dry-run`.
 
-Transient errors (timeouts, 429, 5xx) retry with backoff: story fetches, uploads, Fish TTS calls and podcast chapter drafting all retry instead of killing the run, and an invalid writer chapter is retried too. If the Fish plan rejects the paid model, the podcast renderer drops to `s2.1-pro-free` for the rest of the run.
+Transient errors (timeouts, 429, 5xx) retry with backoff: story fetches, uploads, Fish TTS calls and podcast chapter drafting all retry instead of killing the run, and an invalid writer chapter is retried too. Podcast speech uses Fish `s2.1-pro-free` until the free window closes (guard date 1 December 2026), after which synthesis stops with a clear error. To pay for `s2.1-pro`, set `FISH_ALLOW_PAID=1` and `FISH_AUDIO_MODEL=s2.1-pro`. If the plan then rejects the paid model while the free window is still open, the renderer drops to `s2.1-pro-free` for the rest of the run. `--provider kokoro` renders locally with no Fish call.
 
 Podcast renders voice turns with a few requests in flight (assembly still follows script order). Tune with `TWK_SYNTH_CONCURRENCY` (default 3, max 6).
 

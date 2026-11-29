@@ -4,6 +4,7 @@ import {
   normalizeForSpeech,
   stripDeliveryTags,
   stripRedundantResumePrefix,
+  splitDeepgramChunks,
   trimSilence,
   encodeWav,
   makeNoteFlipSfx,
@@ -206,4 +207,23 @@ test("draftSceneWithRetry retries cross-scene repetition and forwards feedback",
   assert.equal(seenFeedback[0], null);
   assert.match(seenFeedback[1], /repeats sentence from turn 1/);
   assert.equal(result.turns[0].text, "Fresh follow-up point with completely new wording and details.");
+});
+
+
+test("splitDeepgramChunks keeps short text intact and splits long multi-sentence text cleanly", () => {
+  assert.deepEqual(splitDeepgramChunks("Short line."), ["Short line."]);
+  assert.deepEqual(splitDeepgramChunks("   "), []);
+
+  const sentences = Array.from({ length: 30 }, (_, i) => `Sentence number ${i + 1} explains the chip architecture clearly.`);
+  const longText = sentences.join(" ");
+  const chunks = splitDeepgramChunks(longText, 300);
+  assert.ok(chunks.length > 1);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 300, `chunk too long: ${chunk.length}`);
+  }
+  assert.equal(chunks.join(" "), longText);
+
+  const unbroken = "a".repeat(250);
+  const sliced = splitDeepgramChunks(unbroken, 100);
+  assert.deepEqual(sliced.map((s) => s.length), [100, 100, 50]);
 });

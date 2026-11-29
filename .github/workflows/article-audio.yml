@@ -2,7 +2,7 @@ name: Article audio
 
 # Reads new TechWhoKnows stories aloud with Kokoro and uploads the MP3s (generate.mjs).
 # Public repo, so standard runners are free. The site sends a repository_dispatch right after publishing;
-# the hourly cron is only a backstop (GitHub delays scheduled runs by many hours).
+# the twice-daily cron is only a backstop (GitHub delays scheduled runs by many hours).
 on:
   schedule:
     - cron: "20 1,13 * * *" # 2x/day backstop (09:20 and 21:20 SGT)
@@ -126,7 +126,7 @@ jobs:
             "${extra_args[@]}"
 
   # GitHub switches off scheduled workflows in public repos after 60 days without a commit.
-  # Re-enabling this workflow once a month through the API keeps the hourly schedule alive.
+  # Re-enabling this workflow once a month through the API keeps the scheduled backstop alive.
   keepalive:
     if: github.event.schedule == '0 3 1 * *'
     runs-on: ubuntu-latest

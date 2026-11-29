@@ -3,15 +3,17 @@
  * Generates multi-speaker Who Knows (the TechWhoKnows podcast) episodes with exact millisecond
  * transcript timestamps, chapter markers, and a Podcast RSS 2.0 feed.
  *
- * Supports two TTS providers:
- *   - fish   : Fish Audio API (default: s2.1-pro-free; set FISH_AUDIO_MODEL=s2.1-pro later)
- *   - kokoro : Optional local comparison mode (Apache 2.0); production uses Fish Audio
+ * Supports three TTS providers:
+ *   - deepgram : Deepgram Aura-2 API (default; requires DEEPGRAM_API_KEY or TWK relay)
+ *   - fish     : Fish Audio API (default: s2.1-pro-free; paid s2.1-pro needs FISH_ALLOW_PAID=1 and FISH_AUDIO_MODEL=s2.1-pro)
+ *   - kokoro   : Optional local comparison mode (Apache 2.0)
  *
  * Usage:
  *   node podcast/generate-podcast.mjs --episode ep-01-asean-compute-race
  *   node podcast/generate-podcast.mjs --episode ep-01-asean-compute-race --provider kokoro
  */
 import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -21,7 +23,7 @@ import { cacheKey, readCache, writeCache, pruneCache } from "./cache.mjs";
 import { cachedSpeech, speechIdentity } from "./speech-cache.mjs";
 import { modelConfig } from "./direct-model.mjs";
 import { directPlan, directChapter, directReview, directRepairTurns, extractIssueTurnTargets } from "./direct-editor.mjs";
-import { assertFreeFish } from "./fish-cost-guard.mjs";
+import { FREE_FISH_MODEL, assertFishModelAllowed, freeFishFallbackAvailable, paidFishAllowed } from "./fish-cost-guard.mjs";
 import { publishPodcastFiles } from "./publish.mjs";
 import { EDITORIAL_VERSION, assertScriptQuality, continuityContext, scriptIdentity } from "./editorial.mjs";
 import { normalizeForSpeech } from "../pronunciation.mjs";
@@ -40,7 +42,7 @@ const { values: args } = parseArgs({
     source: { type: "string", multiple: true },
     minutes: { type: "string", default: "30" },
     "draft-only": { type: "boolean", default: false },
-    provider: { type: "string", default: process.env.TTS_PROVIDER || "fish" },
+    provider: { type: "string", default: process.env.TTS_PROVIDER || "deepgram" },
     "fish-model": { type: "string", default: process.env.FISH_AUDIO_MODEL || "s2.1-pro-free" },
     publish: { type: "boolean", default: Boolean(process.env.TWK_AUTOMATION_URL && process.env.AUTOMATION_INGEST_SECRET) },
     out: { type: "string" },
@@ -55,7 +57,6 @@ const PLAN_SCHEMA = 2;
 const TURN_GAP_S = 0.18;
 const CHAPTER_GAP_S = 0.55;
 const KOKORO_MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
-const FREE_FISH_MODEL = "s2.1-pro-free";
 // Synthesis requests run this many at a time. Fish latency dominates a render, so overlapping
 // turns cuts wall-clock time roughly by this factor while assembly stays in script order.
 const SYNTH_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.TWK_SYNTH_CONCURRENCY || 5)));
@@ -89,7 +90,7 @@ async function withRetry(fn, { attempts = 3, baseMs = 2000, label = "request", r
       return await fn();
     } catch (error) {
       last = error;
-      const retryable = !error.auditFailure && ((!error.status || error.status === 429 || error.status >= 500) || (checkRetry && checkRetry(error)));
+      const retryable = !error.auditFailure && !error.guard && ((!error.status || error.status === 429 || error.status >= 500) || (checkRetry && checkRetry(error)));
       if (!retryable || attempt === attempts) throw error;
       let wait = baseMs * 2 ** (attempt - 1);
       if (typeof error.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) {
@@ -147,6 +148,7 @@ const DEFAULT_VOICES = {
   A: {
     name: "Jade Chen",
     role: "Lead Tech Editor",
+    deepgramVoice: process.env.DEEPGRAM_VOICE_A || "aura-2-thalia-en",
     fishId: process.env.FISH_VOICE_A || "b545c585f631496c914815291da4e893",
     fishSpeed: Number(process.env.FISH_SPEED_A || 1.06),
     kokoroId: process.env.KOKORO_VOICE_A || "bf_emma",
@@ -154,6 +156,7 @@ const DEFAULT_VOICES = {
   B: {
     name: "Alok Nair",
     role: "Systems & Infrastructure Analyst",
+    deepgramVoice: process.env.DEEPGRAM_VOICE_B || "aura-2-apollo-en",
     fishId: process.env.FISH_VOICE_B || "b9566ee13b074cc9afe09caf9fd47ec7",
     fishSpeed: Number(process.env.FISH_SPEED_B || 1.04),
     kokoroId: process.env.KOKORO_VOICE_B || "bm_george",
@@ -335,9 +338,110 @@ function stripRedundantResumePrefix(turns) {
   return cleaned;
 }
 
+function splitDeepgramChunks(text, maxChars = 1800) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  const chunks = [];
+  let current = "";
+  const pushCurrent = () => {
+    if (current) {
+      chunks.push(current);
+      current = "";
+    }
+  };
+  const appendPart = (part) => {
+    if (!part) return;
+    if (part.length > maxChars) {
+      pushCurrent();
+      for (let i = 0; i < part.length; i += maxChars) {
+        chunks.push(part.slice(i, i + maxChars));
+      }
+      return;
+    }
+    const candidate = current ? `${current} ${part}` : part;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+    } else {
+      pushCurrent();
+      current = part;
+    }
+  };
+
+  for (const sentence of clean.split(/(?<=[.!?])\s+/)) {
+    if (sentence.length <= maxChars) {
+      appendPart(sentence);
+    } else {
+      for (const word of sentence.split(/\s+/)) {
+        appendPart(word);
+      }
+    }
+  }
+  pushCurrent();
+  return chunks;
+}
+
+async function synthDeepgram(text, voiceModel = "aura-2-thalia-en") {
+  const apiKey = process.env.DEEPGRAM_API_KEY?.trim();
+  if (apiKey) {
+    const url = `https://api.deepgram.com/v1/speak?model=${encodeURIComponent(voiceModel)}&encoding=mp3`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ text }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      const err = new Error(`Deepgram TTS ${res.status}: ${body.slice(0, 200)}`);
+      err.status = res.status;
+      err.retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+      throw err;
+    }
+    return { audio: Buffer.from(await res.arrayBuffer()), model: voiceModel };
+  }
+
+  // Relay through Vercel (TWK) where DEEPGRAM_API_KEY is stored.
+  const baseUrl = (process.env.TWK_AUTOMATION_URL || "").replace(/\/$/, "");
+  const secret = process.env.AUTOMATION_INGEST_SECRET || "";
+  if (!baseUrl || !secret) {
+    throw new Error("Neither DEEPGRAM_API_KEY nor TWK_AUTOMATION_URL/AUTOMATION_INGEST_SECRET is set");
+  }
+  const res = await fetch(`${baseUrl}/api/automation/podcast`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      action: "tts",
+      provider: "deepgram",
+      text,
+      model: voiceModel,
+    }),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    const err = new Error(`TWK TTS proxy ${res.status}: ${body.slice(0, 200)}`);
+    err.status = res.status;
+    err.retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+    throw err;
+  }
+  return { audio: Buffer.from(await res.arrayBuffer()), model: voiceModel };
+}
+
+function synthDeepgramWithRetry(text, voiceModel) {
+  return withRetry(() => synthDeepgram(text, voiceModel), { attempts: 4, baseMs: 2000, label: "Deepgram TTS" });
+}
+
 async function synthFish(text, referenceId, speed = 1.05) {
   const requestedModel = activeFishModel;
-  assertFreeFish(requestedModel);
+  assertFishModelAllowed(requestedModel, { allowPaid: paidFishAllowed() });
   const apiKey = process.env.FISH_AUDIO_API_KEY;
   if (apiKey) {
     const res = await fetch("https://api.fish.audio/v1/tts", {
@@ -417,7 +521,7 @@ async function synthFishWithRetry(...input) {
   } catch (error) {
     // The plan can't use the paid model (402/401/403): drop to the free tier for the rest of the run.
     const authFailure = error.status === 401 || error.status === 402 || error.status === 403;
-    if (authFailure && initiallyRequestedModel !== FREE_FISH_MODEL) {
+    if (authFailure && initiallyRequestedModel !== FREE_FISH_MODEL && freeFishFallbackAvailable()) {
       if (!fishFallbackLogged) {
         log(`Fish model ${activeFishModel} unavailable (${error.status}); falling back to ${FREE_FISH_MODEL} for this run.`);
         fishFallbackLogged = true;
@@ -589,7 +693,14 @@ async function writeEpisode(episodesRoot) {
     throw new Error("--auto requires TWK_AUTOMATION_URL and AUTOMATION_INGEST_SECRET");
   }
   const direct = process.env.PODCAST_EXECUTION === "github";
-  if (direct && !process.env.FISH_AUDIO_API_KEY) throw new Error("GitHub-first mode requires direct Fish credential; Vercel relay disabled");
+  if (direct) {
+    if (args.provider === "deepgram" && !process.env.DEEPGRAM_API_KEY) {
+      throw new Error("GitHub-first mode requires direct DEEPGRAM_API_KEY; Vercel relay disabled");
+    }
+    if (args.provider === "fish" && !process.env.FISH_AUDIO_API_KEY) {
+      throw new Error("GitHub-first mode requires direct Fish credential; Vercel relay disabled");
+    }
+  }
   const params = new URLSearchParams({ format: direct ? "source-export" : "plan", minutes: args.minutes });
   if (args.story) params.set("story", args.story);
   if (args.writer) params.set("writer", args.writer);
@@ -795,7 +906,12 @@ async function writeEpisode(episodesRoot) {
 async function main() {
   if (process.env.PODCAST_EXECUTION === "github") {
     modelConfig();
-    if (!process.env.FISH_AUDIO_API_KEY) throw new Error("GitHub-first mode requires direct Fish credential; Vercel relay disabled");
+    if (args.provider === "deepgram" && !process.env.DEEPGRAM_API_KEY) {
+      throw new Error("GitHub-first mode requires direct DEEPGRAM_API_KEY; Vercel relay disabled");
+    }
+    if (args.provider === "fish" && !process.env.FISH_AUDIO_API_KEY) {
+      throw new Error("GitHub-first mode requires direct Fish credential; Vercel relay disabled");
+    }
   }
   if (!args.episode && !args.auto) {
     console.error("Provide --episode <slug> or --auto");
@@ -879,7 +995,31 @@ async function main() {
       const speechText = normalizeForSpeech(seg);
       if (!speechText) continue;
       let segSamples;
-      if (activeProvider === "fish") {
+      if (activeProvider === "deepgram") {
+        const cleanText = stripDeliveryTags(speechText);
+        if (!cleanText) continue;
+        const chunks = splitDeepgramChunks(cleanText, 1800);
+        const chunkSamples = [];
+        for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+          const chunk = chunks[cIdx];
+          const { samples, hit } = await cachedSpeech({
+            root: CACHE_DIR,
+            identity: speechIdentity({ provider: "deepgram", text: chunk, voice: voice.deepgramVoice }),
+            synthesize: () => synthDeepgramWithRetry(chunk, voice.deepgramVoice),
+            decode: (audio) => decodeAudioToFloat32(ffmpegPath, null, `${i}-${sIdx}-${cIdx}`, audio, "mp3"),
+            warn: log,
+          });
+          if (hit) speechHits++; else speechMisses++;
+          chunkSamples.push(samples);
+        }
+        const totalChunkLen = chunkSamples.reduce((sum, c) => sum + c.length, 0);
+        segSamples = new Float32Array(totalChunkLen);
+        let chunkOffset = 0;
+        for (const chunk of chunkSamples) {
+          segSamples.set(chunk, chunkOffset);
+          chunkOffset += chunk.length;
+        }
+      } else if (activeProvider === "fish") {
         const speed = Number.isFinite(turn.speed) ? Math.max(0.9, Math.min(1.12, turn.speed)) : voice.fishSpeed;
         const { samples, hit } = await cachedSpeech({
           root: CACHE_DIR,
@@ -1046,7 +1186,11 @@ async function main() {
     durationSeconds,
     bytes: mp3Stat.size,
     provider: activeProvider,
-    model: activeProvider === "fish" ? activeFishModel : KOKORO_MODEL_ID,
+    model: activeProvider === "deepgram"
+      ? `${DEFAULT_VOICES.A.deepgramVoice}+${DEFAULT_VOICES.B.deepgramVoice}`
+      : activeProvider === "fish"
+        ? activeFishModel
+        : KOKORO_MODEL_ID,
     hosts: {
       A: { name: DEFAULT_VOICES.A.name, role: DEFAULT_VOICES.A.role },
       B: { name: DEFAULT_VOICES.B.name, role: DEFAULT_VOICES.B.role },
@@ -1088,7 +1232,9 @@ async function publishToTwk(slug, outDir, episodesRoot) {
   log(`Published to ${doneJson.episodeUrl} | IndexNow: ${doneJson.indexing?.indexNow?.message || "ok"}`);
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// realpath both sides: on macOS the temp dir is a symlink (/var -> /private/var).
+const realOrSelf = (p) => { try { return realpathSync(p); } catch { return path.resolve(p); } };
+const isDirectRun = Boolean(process.argv[1]) && realOrSelf(process.argv[1]) === realOrSelf(fileURLToPath(import.meta.url));
 if (isDirectRun) {
   main().catch((err) => {
     console.error("[twk-podcast] FATAL:", err);
@@ -1098,4 +1244,4 @@ if (isDirectRun) {
   }));
 }
 
-export { normalizeForSpeech, stripDeliveryTags, stripRedundantResumePrefix, trimSilence, encodeWav, makeNoteFlipSfx, parseRetryAfterMs, withRetry, mapWithConcurrency, decodeAudioToFloat32, resolveFfmpeg, runFfmpeg };
+export { rebuildRssFeed, normalizeForSpeech, stripDeliveryTags, stripRedundantResumePrefix, splitDeepgramChunks, synthDeepgram, trimSilence, encodeWav, makeNoteFlipSfx, parseRetryAfterMs, withRetry, mapWithConcurrency, decodeAudioToFloat32, resolveFfmpeg, runFfmpeg };
