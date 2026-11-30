@@ -1,7 +1,10 @@
 import { cacheKey, readCache, writeCache, removeCache } from "./cache.mjs";
 
-export function speechIdentity({ text, voice, speed, model, route = "direct" }) {
-  return { schema: 2, provider: "fish", route, model, text, voice, speed,
+export function speechIdentity({ provider = "fish", text, voice, speed, model, route = "direct" }) {
+  if (provider === "deepgram") {
+    return { schema: 2, provider: "deepgram", route, model: model ?? voice, text, voice, format: "mp3", sampleRate: 24000 };
+  }
+  return { schema: 2, provider, route, model, text, voice, speed,
     format: "mp3", bitrate: route === "proxy" ? 64 : 128, temperature: route === "proxy" ? 0.68 : 0.84, topP: route === "proxy" ? 0.78 : 0.86,
     volume: 0, normalizeLoudness: true, sampleRate: 24000 };
 }

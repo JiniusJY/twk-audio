@@ -47,7 +47,7 @@ test('reviewer cannot return the writer identity even if adapter misbehaves',asy
 
 test('GitHub-first episode rerender cannot silently use the Vercel relay',async()=>{
  const {spawnSync}=await import('node:child_process');
- const child=spawnSync(process.execPath,['podcast/generate-podcast.mjs','--episode','fixture','--no-publish'],{encoding:'utf8',env:{...process.env,PODCAST_EXECUTION:'github',NVIDIA_API_KEY:'fixture',FISH_AUDIO_API_KEY:''}});
+ const child=spawnSync(process.execPath,['podcast/generate-podcast.mjs','--episode','fixture','--no-publish'],{encoding:'utf8',env:{...process.env,PODCAST_EXECUTION:'github',NVIDIA_API_KEY:'fixture',FISH_AUDIO_API_KEY:'',DEEPGRAM_API_KEY:''}});
  assert.notEqual(child.status,0);assert.match(child.stderr,/requires direct (?:DEEPGRAM_API_KEY|Fish credential)/);assert.doesNotMatch(child.stderr,/ENOENT/);
 });
 

@@ -1004,7 +1004,7 @@ async function main() {
           const chunk = chunks[cIdx];
           const { samples, hit } = await cachedSpeech({
             root: CACHE_DIR,
-            identity: speechIdentity({ provider: "deepgram", text: chunk, voice: voice.deepgramVoice }),
+            identity: speechIdentity({ provider: "deepgram", text: chunk, voice: voice.deepgramVoice, model: voice.deepgramVoice, route: process.env.DEEPGRAM_API_KEY?.trim() ? "direct" : "proxy" }),
             synthesize: () => synthDeepgramWithRetry(chunk, voice.deepgramVoice),
             decode: (audio) => decodeAudioToFloat32(ffmpegPath, null, `${i}-${sIdx}-${cIdx}`, audio, "mp3"),
             warn: log,

@@ -42,7 +42,7 @@ jobs:
         id: check
         env:
           TWK_AUTOMATION_URL: ${{ secrets.TWK_AUTOMATION_URL }}
-          AUTOMATION_INGEST_SECRET: ${{ secrets.AUTOMATION_INGEST_SECRET }}
+          AUTOMATION_INGEST_SECRET: ${{ secrets.AUTOMATION_SECRET_PUBLISH || secrets.AUTOMATION_INGEST_SECRET }}
           WORKERS: ${{ github.event.inputs.workers || '1' }}
         run: |
           set -o pipefail
@@ -80,14 +80,12 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.check.outputs.shards) }}
     env:
-      TWK_AUTOMATION_URL: ${{ secrets.TWK_AUTOMATION_URL }}
-      AUTOMATION_INGEST_SECRET: ${{ secrets.AUTOMATION_INGEST_SECRET }}
       TWK_AUDIO_VOICE: bf_emma
       KOKORO_CACHE_DIR: ${{ github.workspace }}/.cache/models
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
@@ -95,7 +93,7 @@ jobs:
       # so a run starts reading in seconds instead of downloading for minutes.
       - name: Restore dependencies
         id: deps
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: node_modules
           key: audio-node-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
@@ -108,12 +106,16 @@ jobs:
         run: npm test
 
       - name: Restore Kokoro model
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/models
           key: kokoro-82m-v1.0-onnx-q8
 
       - name: Read stories aloud
+        # Secrets only reach the step that needs them, never npm ci (install scripts) or tests.
+        env:
+          TWK_AUTOMATION_URL: ${{ secrets.TWK_AUTOMATION_URL }}
+          AUTOMATION_INGEST_SECRET: ${{ secrets.AUTOMATION_SECRET_PUBLISH || secrets.AUTOMATION_INGEST_SECRET }}
         run: |
           extra_args=()
           if [[ -n "${{ needs.check.outputs.days }}" ]]; then

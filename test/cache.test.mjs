@@ -100,3 +100,18 @@ test("direct and proxy speech parameters cannot share cached audio",()=>{
  const direct=speechIdentity({...base,route:"direct"}),proxy=speechIdentity({...base,route:"proxy"});
  assert.notDeepEqual(direct,proxy);assert.equal(proxy.bitrate,64);assert.equal(proxy.temperature,0.68);assert.equal(direct.bitrate,128);
 });
+
+test("deepgram speechIdentity caches consistently across direct and proxy routes", () => temporary(async (root) => {
+ let calls = 0;
+ const id = speechIdentity({ provider: "deepgram", text: "Hello Deepgram", voice: "aura-2-thalia-en", model: "aura-2-thalia-en", route: "direct" });
+ assert.equal(id.provider, "deepgram");
+ assert.equal(id.model, "aura-2-thalia-en");
+ const opts = { root, identity: id, decode, synthesize: async () => { calls++; return { audio: Buffer.from("valid"), model: "aura-2-thalia-en" }; } };
+ const cold = await cachedSpeech(opts);
+ const warm = await cachedSpeech(opts);
+ assert.equal(cold.hit, false);
+ assert.equal(warm.hit, true);
+ assert.equal(calls, 1);
+ const proxyId = speechIdentity({ provider: "deepgram", text: "Hello Deepgram", voice: "aura-2-thalia-en", model: "aura-2-thalia-en", route: "proxy" });
+ assert.notEqual(cacheKey(id), cacheKey(proxyId));
+}));

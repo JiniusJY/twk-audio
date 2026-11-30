@@ -44,27 +44,21 @@ jobs:
       PODCAST_WRITER: ${{ github.event.inputs.writer || github.event.client_payload.writer }}
       PODCAST_PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
       PODCAST_EXECUTION: github
-      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-      DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
       DEEPGRAM_VOICE_A: ${{ vars.DEEPGRAM_VOICE_A }}
       DEEPGRAM_VOICE_B: ${{ vars.DEEPGRAM_VOICE_B }}
-      FISH_AUDIO_API_KEY: ${{ secrets.FISH_AUDIO_API_KEY }}
-      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       TTS_PROVIDER: ${{ vars.TTS_PROVIDER || 'deepgram' }}
       FISH_AUDIO_MODEL: ${{ vars.FISH_AUDIO_MODEL || 's2.1-pro-free' }}
       FISH_ALLOW_PAID: ${{ vars.FISH_ALLOW_PAID }}
-      TWK_AUTOMATION_URL: ${{ secrets.TWK_AUTOMATION_URL }}
-      AUTOMATION_INGEST_SECRET: ${{ secrets.AUTOMATION_INGEST_SECRET }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
       - name: Restore dependencies
         id: deps
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: node_modules
           key: audio-node-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
@@ -78,7 +72,7 @@ jobs:
 
       - name: Restore reusable podcast work
         id: podcast-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/podcast
           # Caches are immutable. Each attempt saves a new snapshot; restores use
@@ -88,6 +82,14 @@ jobs:
             podcast-work-v1-${{ runner.os }}-
 
       - name: Generate podcast episode
+        # Secrets only reach the step that needs them, never npm ci (install scripts) or tests.
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
+          FISH_AUDIO_API_KEY: ${{ secrets.FISH_AUDIO_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          TWK_AUTOMATION_URL: ${{ secrets.TWK_AUTOMATION_URL }}
+          AUTOMATION_INGEST_SECRET: ${{ secrets.AUTOMATION_SECRET_PUBLISH || secrets.AUTOMATION_INGEST_SECRET }}
         run: |
           args=(--provider "${TTS_PROVIDER:-deepgram}")
           if [[ "$PODCAST_PUBLISH" == "true" ]]; then
@@ -108,14 +110,14 @@ jobs:
 
       - name: Save reusable podcast work (including failed runs)
         if: always() && steps.podcast-cache.outcome == 'success'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/podcast
           key: ${{ steps.podcast-cache.outputs.cache-primary-key }}
 
       - name: Upload episode artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           if-no-files-found: ignore
           name: podcast-${{ env.EPISODE }}-${{ github.run_attempt }}
