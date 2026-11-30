@@ -149,6 +149,7 @@ const DEFAULT_VOICES = {
     name: "Jade Chen",
     role: "Lead Tech Editor",
     deepgramVoice: process.env.DEEPGRAM_VOICE_A || "aura-2-thalia-en",
+    deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_A || 1.03),
     fishId: process.env.FISH_VOICE_A || "b545c585f631496c914815291da4e893",
     fishSpeed: Number(process.env.FISH_SPEED_A || 1.06),
     kokoroId: process.env.KOKORO_VOICE_A || "bf_emma",
@@ -156,7 +157,8 @@ const DEFAULT_VOICES = {
   B: {
     name: "Alok Nair",
     role: "Systems & Infrastructure Analyst",
-    deepgramVoice: process.env.DEEPGRAM_VOICE_B || "aura-2-apollo-en",
+    deepgramVoice: process.env.DEEPGRAM_VOICE_B || "aura-2-hermes-en",
+    deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_B || 1.06),
     fishId: process.env.FISH_VOICE_B || "b9566ee13b074cc9afe09caf9fd47ec7",
     fishSpeed: Number(process.env.FISH_SPEED_B || 1.04),
     kokoroId: process.env.KOKORO_VOICE_B || "bm_george",
@@ -197,8 +199,10 @@ function runFfmpeg(ffmpegPath, ffmpegArgs, { inputBuffer = null, captureStdout =
   });
 }
 
-/** Decode any audio buffer (e.g., Fish MP3) to mono 24kHz Float32Array via ffmpeg pipes (zero temp files). */
-async function decodeAudioToFloat32(ffmpegPath, _tmpDir, _index, audioBuffer, ext = "mp3") {
+/** Decode any audio buffer (e.g., Deepgram/Fish MP3) to mono 24kHz Float32Array via ffmpeg pipes (zero temp files). */
+async function decodeAudioToFloat32(ffmpegPath, _tmpDir, _index, audioBuffer, ext = "mp3", { tempo = 1 } = {}) {
+  const clampedTempo = Number.isFinite(tempo) ? Math.max(0.9, Math.min(1.15, tempo)) : 1;
+  const filterArgs = Math.abs(clampedTempo - 1) > 0.005 ? ["-af", `atempo=${clampedTempo.toFixed(3)}`] : [];
   const raw = await runFfmpeg(
     ffmpegPath,
     [
@@ -209,6 +213,7 @@ async function decodeAudioToFloat32(ffmpegPath, _tmpDir, _index, audioBuffer, ex
       ext,
       "-i",
       "pipe:0",
+      ...filterArgs,
       "-ac",
       "1",
       "-ar",
@@ -998,6 +1003,7 @@ async function main() {
       if (activeProvider === "deepgram") {
         const cleanText = stripDeliveryTags(speechText);
         if (!cleanText) continue;
+        const tempo = Number.isFinite(turn.speed) ? Math.max(0.9, Math.min(1.12, turn.speed)) : voice.deepgramSpeed;
         const chunks = splitDeepgramChunks(cleanText, 1800);
         const chunkSamples = [];
         for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
@@ -1006,7 +1012,7 @@ async function main() {
             root: CACHE_DIR,
             identity: speechIdentity({ provider: "deepgram", text: chunk, voice: voice.deepgramVoice, model: voice.deepgramVoice, route: process.env.DEEPGRAM_API_KEY?.trim() ? "direct" : "proxy" }),
             synthesize: () => synthDeepgramWithRetry(chunk, voice.deepgramVoice),
-            decode: (audio) => decodeAudioToFloat32(ffmpegPath, null, `${i}-${sIdx}-${cIdx}`, audio, "mp3"),
+            decode: (audio) => decodeAudioToFloat32(ffmpegPath, null, `${i}-${sIdx}-${cIdx}`, audio, "mp3", { tempo }),
             warn: log,
           });
           if (hit) speechHits++; else speechMisses++;

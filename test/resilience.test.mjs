@@ -150,6 +150,9 @@ test('withRetry honours shouldRetry, decodeAudioToFloat32 decodes via pipes, and
   assert.ok(samples instanceof Float32Array);
   assert.ok(samples.length > 1000);
   assert.ok(samples.every(Number.isFinite));
+  const fasterSamples = await decodeAudioToFloat32(ffmpeg, null, 'test-fast', kitBytes, 'mp3', { tempo: 1.08 });
+  assert.ok(fasterSamples instanceof Float32Array);
+  assert.ok(fasterSamples.length > 1000 && fasterSamples.length < samples.length);
 
   const tmpCache = await mkdtemp(path.join(os.tmpdir(), 'twk-cache-test-'));
   try {
