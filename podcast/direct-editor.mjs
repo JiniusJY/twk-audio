@@ -286,6 +286,34 @@ export async function directPlan(snapshot, minutes, { config = modelConfig(), ca
   return { pending: true, model: reply.model, plan: { ...snapshot, ...p, targetMinutes, chapters, sources } };
 }
 
+const EXCESS_OPENER_RE = /^((?:\[[^\]]{1,32}\]\s*)*)(wait|hold on|right|exactly|precisely|agreed|absolutely)(?:[.,!?:—–-]+|\s+[—–-]+\s*)\s*(.+)$/i;
+
+export function trimExcessVerbalTics(turns, maxPerOpener = 3) {
+  const counts = new Map();
+  return turns.map((turn) => {
+    if (turn.segment === 'subscribe' || typeof turn.text !== 'string') return turn;
+    const m = EXCESS_OPENER_RE.exec(turn.text);
+    if (!m) return turn;
+    const word = m[2].toLowerCase();
+    const seen = counts.get(word) || 0;
+    counts.set(word, seen + 1);
+    if (seen < maxPerOpener) return turn;
+    const rest = m[3].trim();
+    if (!rest) return turn;
+    const cap = rest.charAt(0).toUpperCase() + rest.slice(1);
+    const nextText = `${m[1]}${cap}`;
+    let nextTts = turn.ttsText;
+    if (typeof turn.ttsText === 'string') {
+      const tm = EXCESS_OPENER_RE.exec(turn.ttsText);
+      if (tm && tm[3].trim()) {
+        const tRest = tm[3].trim();
+        nextTts = `${tm[1]}${tRest.charAt(0).toUpperCase() + tRest.slice(1)}`;
+      }
+    }
+    return { ...turn, text: nextText, ...(nextTts != null ? { ttsText: nextTts } : {}) };
+  });
+}
+
 export async function directChapter(input, { config = modelConfig(), call = directJson } = {}) {
   const { plan, index, part, previous, retryFeedback } = input;
   const chapter = plan.chapters[index];
@@ -363,12 +391,13 @@ export async function directChapter(input, { config = modelConfig(), call = dire
   if (isFinalScene && /\bnext chapter\b/i.test(turns[turns.length - 1]?.text || '')) {
     throw new Error('Invalid dialogue scene: final scene must end with a sign-off, not tease a next chapter');
   }
-  assertScriptQuality({ ...plan, turns });
+  const polishedTurns = trimExcessVerbalTics(turns, 3);
+  assertScriptQuality({ ...plan, turns: polishedTurns });
   return {
     model: reply.model,
-    words: turns.reduce((n, t) => n + t.text.split(/\s+/).length, 0),
+    words: polishedTurns.reduce((n, t) => n + t.text.split(/\s+/).length, 0),
     turns: [
-      ...turns.map((t, i) => ({ ...t, ...(i === 0 ? { chapter: chapter.title } : {}) })),
+      ...polishedTurns.map((t, i) => ({ ...t, ...(i === 0 ? { chapter: chapter.title } : {}) })),
       ...(part === 1 && index === Math.max(0, Math.floor(plan.chapters.length / 2) - 1) ? plan.subscribeTurns || [] : []),
     ],
   };
@@ -463,6 +492,7 @@ export async function directRepairTurns({ script, sources, flaggedTurns = [], is
   if (replaced.size !== targetIndices.size) {
     throw new Error(`Invalid turn repair: expected ${targetIndices.size} replacements, got ${replaced.size}`);
   }
-  assertScriptQuality({ ...script, turns: nextTurns });
-  return { model: reply.model, turns: nextTurns };
+  const polishedTurns = trimExcessVerbalTics(nextTurns, 3);
+  assertScriptQuality({ ...script, turns: polishedTurns });
+  return { model: reply.model, turns: polishedTurns };
 }
