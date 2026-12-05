@@ -11,7 +11,7 @@ export const HOST_STYLE = [
   'Aim for one or two genuinely funny moments per chapter: irony in official statements, a callback to an earlier line, a crisp comparison. Never punch down.',
   'Never give a host a spouse, children, school, hometown, past job, home gadget or anything they personally did or own. Hypotheticals use "you" or "imagine an ops team", not "I".',
   'Vary turn openings and rhythm: mix punchy 2-6 word reactions ("Hold on, really?", "Wait, seriously?") with 2-4 sentence explanations. Do not start more than two turns per chapter with "Wait", "Hold on" or "Right". Use contractions throughout.',
-  'Performance cues for Fish S3 Pro: use 1 to 2 natural sentence-start [bracket] cues per scene (e.g. [chuckles], [dry], [sceptical], [sighs], [leaning in], [amused]) — never mid-sentence — and up to 2 paired scoped tags (<emphasis>key phrase</emphasis>, <soft>aside</soft>, <slow>key number</slow>) per scene for natural podcast delivery.',
+  'Performance cues for Fish S3 Pro: use at most 1 natural sentence-start [bracket] cue per scene (e.g. [chuckles], [dry], [sceptical], [sighs], [amused]) — never mid-sentence — and up to 2 paired scoped tags (<emphasis>key phrase</emphasis>, <soft>aside</soft>, <slow>key number</slow>) per scene for natural podcast delivery.',
   'Timing: use negative pauseBeforeMs (-140 to -70) on quick interruptions or reactions so hosts naturally talk over the tail of a line, and positive pauseBeforeMs (120 to 450) for thoughtful beats.',
 ].join(' ');
 
@@ -312,6 +312,9 @@ export async function directChapter(input, { config = modelConfig(), call = dire
   const rawTurns = reply.data?.turns;
   if (!Array.isArray(rawTurns)) throw new Error('Invalid dialogue scene: turns must be an array');
   if (rawTurns.length < 4 || rawTurns.length > 100) throw new Error(`Invalid dialogue scene: expected 4-100 turns, got ${rawTurns.length}`);
+  const BRACKET_TAG_RE = /\[(?!sfx:)[^\]]{1,48}\]\s*/gi;
+  const maxBracketTurns = Math.floor(rawTurns.length * 0.18);
+  let keptBracketTurns = 0;
   const turns = rawTurns.map((t, i) => {
     if (typeof t?.text !== 'string' || !t.text.trim()) throw new Error(`Invalid dialogue scene: turn ${i + 1} has empty text`);
     if (t.text.length > 1400) throw new Error(`Invalid dialogue scene: turn ${i + 1} text exceeds 1400 chars`);
@@ -319,8 +322,24 @@ export async function directChapter(input, { config = modelConfig(), call = dire
     if (!Array.isArray(citations) || citations.some((id) => !chapter.sourceIds.includes(id))) throw new Error(`Invalid dialogue scene: turn ${i + 1} has invalid citations`);
     if (t.segment !== undefined) throw new Error(`Invalid dialogue scene: turn ${i + 1} must not set segment`);
     if (t.ttsText != null && (typeof t.ttsText !== 'string' || t.ttsText.length > 1800)) throw new Error(`Invalid dialogue scene: turn ${i + 1} has invalid ttsText`);
+    let text = t.text;
+    let ttsText = t.ttsText;
+    const hasBracket = BRACKET_TAG_RE.test(ttsText || text);
+    BRACKET_TAG_RE.lastIndex = 0;
+    if (hasBracket) {
+      if (keptBracketTurns < maxBracketTurns) {
+        keptBracketTurns++;
+      } else {
+        text = text.replace(BRACKET_TAG_RE, '').replace(/\s+/g, ' ').trim();
+        if (typeof ttsText === 'string') {
+          ttsText = ttsText.replace(BRACKET_TAG_RE, '').replace(/\s+/g, ' ').trim();
+        }
+      }
+    }
     return {
       ...t,
+      text,
+      ...(ttsText != null ? { ttsText } : {}),
       citations,
       ...(Number.isFinite(t.pauseBeforeMs) ? { pauseBeforeMs: Math.max(-180, Math.min(1500, Math.round(t.pauseBeforeMs))) } : {}),
     };

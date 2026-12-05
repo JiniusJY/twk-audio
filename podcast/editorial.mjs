@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-export const EDITORIAL_VERSION = 'podcast-editorial-v3';
+export const EDITORIAL_VERSION = 'podcast-editorial-v4';
 // The show discloses its hosts are AI, so they cannot claim private lives.
 const INVENTED_LIFE_RE = /\b(?:my|our)\s+(?:wife|husband|partner|girlfriend|boyfriend|kids?|children|son|daughter|mum|mom|dad|parents|family|flat|apartment|house|home\s+(?:router|network|lab|server|setup)|college|university|uni|school|old\s+(?:job|boss|team|blog|company))\b|\bwhen I (?:was|worked|lived|studied)\b|\bback when I\b/i;
 const OPENER_RE = /^\s*(?:\[[^\]]{1,32}\]\s*)*(wait|hold on|right|exactly|precisely|agreed|absolutely)\b/i;
