@@ -536,10 +536,10 @@ function stripDeliveryTags(text) {
     .trim();
 }
 
-const REDUNDANT_RESUME_RE = /^(?:(?:\[[^\]]{1,32}\]\s*)*)(?:(?:right|alright|all right|okay|ok|so|now|anyway)[.,!?\s]+)*(?:let['’]?s\s+get\s+)?(?:right\s+)?back\s+to\s+it[.!?,:\s—-]*/i;
+const REDUNDANT_RESUME_RE = /^(?:(?:\[[^\]]{1,32}\]\s*)*)(?:(?:and|right|alright|all right|okay|ok|so|now|anyway)[.,!?\s]+)*(?:(?:let['’]?s\s+get\s+)?(?:right\s+)?back\s+to\s+it[.!?,:\s—-]*|(?:welcome\s+back|we['’]?re\s+back)[.!?,:\s—-]*|back[.!?—-]+\s*)/i;
 
 /**
- * Removes a duplicated "Right. Back to it." / "Back to it." opening on the turn
+ * Removes a duplicated "Right. Back to it." / "Back." / "We're back." opening on the turn
  * immediately following the mid-roll subscribe break.
  */
 function stripRedundantResumePrefix(turns) {
@@ -1687,7 +1687,7 @@ async function main() {
       "-i",
       "pipe:0",
       "-af",
-      "loudnorm=I=-16:TP=-1.5:LRA=11",
+      "loudnorm=I=-16:TP=-2.0:LRA=11",
       "-codec:a",
       "libmp3lame",
       "-ar",

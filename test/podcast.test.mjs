@@ -85,6 +85,22 @@ test("stripRedundantResumePrefix drops empty resume turn and preserves chapter o
   assert.equal(cleaned[1].text, "Back to Fort Meade, the patch failed.");
 });
 
+test("stripRedundantResumePrefix strips standalone Back./We're back./Welcome back. after subscribe break", () => {
+  const cases = [
+    ["Back. OpenAI blinked.", "OpenAI blinked."],
+    ["And we're back. OpenAI blinked.", "OpenAI blinked."],
+    ["Welcome back — OpenAI blinked.", "OpenAI blinked."],
+    ["Back to Fort Meade, the patch failed.", "Back to Fort Meade, the patch failed."],
+  ];
+  for (const [input, expected] of cases) {
+    const cleaned = stripRedundantResumePrefix([
+      { speaker: "A", text: "Right. Back to it.", segment: "subscribe" },
+      { speaker: "A", text: input },
+    ]);
+    assert.equal(cleaned[1].text, expected);
+  }
+});
+
 test("stripDeliveryTags removes bracketed tags", () => {
   assert.equal(stripDeliveryTags("Hello [sighs] there [pauses] friend"), "Hello there friend");
 });

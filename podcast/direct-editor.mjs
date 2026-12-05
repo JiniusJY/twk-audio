@@ -7,11 +7,11 @@ import { assertScriptQuality } from './editorial.mjs';
 export const HOST_STYLE = [
   'Host A is the lead tech editor: dry, sceptical, sharp, quick with a deadpan one-liner, pushes for what the reader should actually do.',
   'Host B is the systems and infrastructure analyst: genuinely curious, gets animated about failure modes and how things break, explains with vivid concrete analogies.',
-  'Write strictly for the EAR, not the page. Break symmetrical A-B-A-B paragraphs: mix 1-to-5 word reactive interruptions ("Wait, seriously?", "Hold on — what?", "Okay, fair.", "No way.") with 2-to-4 sentence explanations. Never write 4 evenly-sized turns in a row.',
+  'Write strictly for the EAR, not the page. Break symmetrical A-B-A-B paragraphs: mix 1-to-5 word reactive interruptions ("Seriously?", "Hang on — what?", "Okay, fair.", "No way.") with 2-to-4 sentence explanations. Never write 4 evenly-sized turns in a row.',
   'Use natural human spoken cadence: contractions throughout, occasional mid-thought self-corrections ("so they did not — well, okay, technically they did not..."), sparse conversational glue ("I mean,", "honestly,", "look,"), and trailing ellipses ("...") before a dry punchline. Never use scripted single-word agreement fillers ("Exactly.", "Precisely.", "Agreed.", "Absolutely.").',
   'They genuinely like each other, riff off each other, and disagree for real when the evidence allows it. Aim for one or two genuinely funny moments per chapter: irony in official statements, a callback to an earlier line, a crisp analogy. Never punch down.',
   'Never give a host a spouse, children, school, hometown, past job, home gadget or anything they personally did or own. Hypotheticals use "you" or "imagine an ops team", not "I".',
-  'Vary turn openings. Do not start more than two turns per chapter with "Wait", "Hold on" or "Right".',
+  'Vary turn openings. Never start more than two turns in the whole episode with the same starter ("Wait", "Hold on", "Right", "So", "Exactly").',
   'Performance cues for Fish S3 Pro: use at most 1 natural sentence-start [bracket] cue per scene (e.g. [chuckles], [dry], [sceptical], [sighs], [amused]) — never mid-sentence — and 1 to 3 paired scoped tags per scene (<emphasis>contrast word</emphasis>, <soft>dry aside</soft>, <slow>key figure</slow>, <fast>quick setup</fast>) to vary vocal tempo and dynamics.',
   'Timing: use negative pauseBeforeMs (-140 to -70) on quick interruptions or reactions so hosts naturally jump in on the tail of a line, and positive pauseBeforeMs (120 to 450) for thoughtful beats.',
 ].join(' ');
