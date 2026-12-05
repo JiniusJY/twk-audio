@@ -298,13 +298,25 @@ export async function directChapter(input, { config = modelConfig(), call = dire
       url,
       upstream: upstream?.map((u) => ({ ...u, text: String(u.text || '').slice(0, 10000) })),
     }));
+  const isOpeningScene = index === 0 && part === 0;
+  const isFinalScene = index === plan.chapters.length - 1 && part === 1;
+  const isMidrollBefore = part === 1 && index === Math.max(0, Math.floor(plan.chapters.length / 2) - 1);
+  const sceneArcRule = isOpeningScene
+    ? 'Opening scene: lead immediately with the sharpest concrete hook from the evidence, weave in a crisp 2-second show ID on turn 1 or 2 ("Welcome to Who Knows, I\'m Jade Chen" / "And I\'m Alok Nair"), and end this first half with a sharp question for the other host.'
+    : isFinalScene
+      ? 'FINAL SCENE OF THE EPISODE: land the sharpest practical takeaway and end with a crisp, natural sign-off (e.g. "That\'s Who Knows for today — catch you next episode."). NEVER say "Next chapter" or tease another topic.'
+      : isMidrollBefore
+        ? 'End this scene with a natural conversational handoff (no "Next chapter:" label) before a short break.'
+        : part === 0
+          ? 'End this first half with a useful, specific question for the other host.'
+          : 'End this second half with a sharp takeaway and natural conversational bridge to the next topic (never literally say "Next chapter:").';
   const reply = await call(
     config,
     [
       SYSTEM,
       {
         role: 'user',
-        content: `Write ONLY the NEW turns for half ${part + 1} of chapter ${index + 1} ("${chapter.title}"): ${JSON.stringify(chapter)}. Other chapters: ${JSON.stringify(plan.chapters)}. Host A=${plan.hosts.A.name}, B=${plan.hosts.B.name}. Preserve identities. Answer any pending question as the OTHER host. Never re-emit or paraphrase earlier turns, restart introductions, address your own name or invent personal experience. Speak simply with contractions. No generic AI phrases or manufactured debate. Voice and humour rules: ${HOST_STYLE} Write 6 to 12 alternating turns (strictly at least 4 turns). Allowed citation IDs for this chapter: ${JSON.stringify(chapter.sourceIds)} (use [] for non-factual turns; never cite other IDs). Word target is a ceiling, not a quota, maximum ${Math.round((plan.targetMinutes * 145) / plan.chapters.length / 2 * 1.15)} words. Return {turns:[{speaker:"A" or "B",text,citations:["src-1"],ttsText:optional pronunciation only,pauseBeforeMs:optional integer -180 to 1500 (negative for quick overlap)}]}. Cite every consequential fact. End first half with a useful question, second half with an answer/bridge.${feedbackNote}${priorBlock}\nSources:${JSON.stringify(chapterSources)}`,
+        content: `Write ONLY the NEW turns for half ${part + 1} of chapter ${index + 1} ("${chapter.title}"): ${JSON.stringify(chapter)}. Other chapters: ${JSON.stringify(plan.chapters)}. Host A=${plan.hosts.A.name}, B=${plan.hosts.B.name}. Preserve identities. Answer any pending question as the OTHER host. Never re-emit or paraphrase earlier turns, restart introductions, address your own name, put [src-1] citations inside spoken text, or invent personal experience. Speak simply with contractions. No generic AI phrases or manufactured debate. Voice and humour rules: ${HOST_STYLE} Write 6 to 12 alternating turns (strictly at least 4 turns). Allowed citation IDs for this chapter: ${JSON.stringify(chapter.sourceIds)} (put them in the "citations" array only, never inside "text"; use [] for non-factual turns). Word target is a ceiling, not a quota, maximum ${Math.round((plan.targetMinutes * 145) / plan.chapters.length / 2 * 1.15)} words. Return {turns:[{speaker:"A" or "B",text,citations:["src-1"],ttsText:optional pronunciation only,pauseBeforeMs:optional integer -180 to 1500 (negative for quick overlap)}]}. Cite every consequential fact. ${sceneArcRule}${feedbackNote}${priorBlock}\nSources:${JSON.stringify(chapterSources)}`,
       },
     ],
     { exclude: reservedReviewer(config), temperature: retryFeedback ? 0.5 : 0.3 },
@@ -312,7 +324,9 @@ export async function directChapter(input, { config = modelConfig(), call = dire
   const rawTurns = reply.data?.turns;
   if (!Array.isArray(rawTurns)) throw new Error('Invalid dialogue scene: turns must be an array');
   if (rawTurns.length < 4 || rawTurns.length > 100) throw new Error(`Invalid dialogue scene: expected 4-100 turns, got ${rawTurns.length}`);
+  const INLINE_SRC_RE = /\s*\[\s*src-\d+(?:\s*,\s*src-\d+)*\s*\]/gi;
   const BRACKET_TAG_RE = /\[(?!sfx:)[^\]]{1,48}\]\s*/gi;
+  const cleanSpoken = (str) => String(str || '').replace(INLINE_SRC_RE, '').replace(/\s+([.,!?;:])/g, '$1').replace(/\s+/g, ' ').trim();
   const maxBracketTurns = Math.floor(rawTurns.length * 0.18);
   let keptBracketTurns = 0;
   const turns = rawTurns.map((t, i) => {
@@ -322,8 +336,9 @@ export async function directChapter(input, { config = modelConfig(), call = dire
     if (!Array.isArray(citations) || citations.some((id) => !chapter.sourceIds.includes(id))) throw new Error(`Invalid dialogue scene: turn ${i + 1} has invalid citations`);
     if (t.segment !== undefined) throw new Error(`Invalid dialogue scene: turn ${i + 1} must not set segment`);
     if (t.ttsText != null && (typeof t.ttsText !== 'string' || t.ttsText.length > 1800)) throw new Error(`Invalid dialogue scene: turn ${i + 1} has invalid ttsText`);
-    let text = t.text;
-    let ttsText = t.ttsText;
+    let text = cleanSpoken(t.text);
+    let ttsText = typeof t.ttsText === 'string' ? cleanSpoken(t.ttsText) : t.ttsText;
+    if (!text) throw new Error(`Invalid dialogue scene: turn ${i + 1} has empty text`);
     const hasBracket = BRACKET_TAG_RE.test(ttsText || text);
     BRACKET_TAG_RE.lastIndex = 0;
     if (hasBracket) {
@@ -344,6 +359,9 @@ export async function directChapter(input, { config = modelConfig(), call = dire
       ...(Number.isFinite(t.pauseBeforeMs) ? { pauseBeforeMs: Math.max(-180, Math.min(1500, Math.round(t.pauseBeforeMs))) } : {}),
     };
   });
+  if (isFinalScene && /\bnext chapter\b/i.test(turns[turns.length - 1]?.text || '')) {
+    throw new Error('Invalid dialogue scene: final scene must end with a sign-off, not tease a next chapter');
+  }
   assertScriptQuality({ ...plan, turns });
   return {
     model: reply.model,

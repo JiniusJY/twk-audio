@@ -61,10 +61,10 @@ const CHAPTER_GAP_S = 0.55;
 const HOST_PAN = { A: -0.10, B: 0.10 };
 const VOCAL_MASTER_CHAIN = [
   "highpass=f=75",
-  "equalizer=f=180:t=q:w=1.2:g=1.6",
-  "equalizer=f=3200:t=q:w=1.5:g=-1.2",
+  "equalizer=f=180:t=q:w=1.2:g=1.4",
+  "equalizer=f=3200:t=q:w=1.5:g=-1.0",
   "equalizer=f=7500:t=q:w=1.0:g=1.0",
-  "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=140:makeup=1.5",
+  "acompressor=threshold=-18dB:ratio=1.9:attack=15:release=160:makeup=1.0",
 ].join(",");
 // Synthesis requests run this many at a time. Fish pay-as-you-go / free accounts allow
 // 5 concurrent requests, so overlapping 5 turns maximizes throughput without 429 churn
@@ -204,7 +204,7 @@ const DEFAULT_VOICES = {
     deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_A || 1.03),
     // Fish Official "Sarah" (2.88M+ uses) — warm, engaged conversational female host.
     fishId: process.env.FISH_VOICE_A || "933563129e564b19a115bedd57b7406a",
-    fishSpeed: Number(process.env.FISH_SPEED_A || 1.02),
+    fishSpeed: Number(process.env.FISH_SPEED_A || 1.04),
   },
   B: {
     name: "Alok Nair",
@@ -213,7 +213,7 @@ const DEFAULT_VOICES = {
     deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_B || 1.06),
     // Fish Official "Ethan" (814k+ uses) — curious, authoritative technical explainer.
     fishId: process.env.FISH_VOICE_B || "536d3a5e000945adb7038665781a4aca",
-    fishSpeed: Number(process.env.FISH_SPEED_B || 1.01),
+    fishSpeed: Number(process.env.FISH_SPEED_B || 1.02),
   },
 };
 
@@ -385,27 +385,27 @@ function panGains(pan = 0) {
   };
 }
 
-function applyEdgeFades(samples, fadeMs = 10) {
+function applyEdgeFades(samples, fadeMs = 14) {
   const out = new Float32Array(samples);
   const fadeSamples = Math.min(Math.floor(out.length / 2), Math.round((fadeMs / 1000) * SAMPLE_RATE));
   for (let i = 0; i < fadeSamples; i++) {
-    const g = i / fadeSamples;
+    const g = 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeSamples);
     out[i] *= g;
     out[out.length - 1 - i] *= g;
   }
   return out;
 }
 
-function trimSilence(samples, threshold = 0.006) {
+function trimSilence(samples, threshold = 0.0025) {
   if (!samples.length) return samples;
   let start = 0;
   let end = samples.length - 1;
   while (start < end && Math.abs(samples[start]) < threshold) start++;
   while (end > start && Math.abs(samples[end]) < threshold) end--;
-  // Keep 55ms of natural breath tail and apply smooth 10ms edge fades to avoid hard digital chops.
-  const pad = Math.round(SAMPLE_RATE * 0.055);
+  // Keep 70ms of natural breath tail and apply smooth 14ms cosine fades so quiet consonants never clip.
+  const pad = Math.round(SAMPLE_RATE * 0.070);
   const sliced = samples.subarray(Math.max(0, start - pad), Math.min(samples.length, end + pad + 1));
-  return applyEdgeFades(sliced, 10);
+  return applyEdgeFades(sliced, 14);
 }
 
 /**
@@ -1435,7 +1435,7 @@ async function main() {
     return slices.map((slice) => {
       const startSample = Math.max(0, Math.min(decoded.length, Math.round(slice.startSec * SAMPLE_RATE)));
       const endSample = Math.max(startSample, Math.min(decoded.length, Math.round(slice.endSec * SAMPLE_RATE)));
-      return trimSilence(decoded.subarray(startSample, endSample));
+      return applyEdgeFades(decoded.subarray(startSample, endSample), 14);
     });
   }
 
@@ -1443,13 +1443,15 @@ async function main() {
     ? groupDialogueBatches(script.turns)
     : script.turns.map((_, idx) => ({ kind: "single", indices: [idx] }));
   const renderedTurns = new Array(script.turns.length);
+  const dialogueBatchId = new Array(script.turns.length).fill(-1);
 
-  await mapWithConcurrency(synthUnits, SYNTH_CONCURRENCY, async (unit) => {
+  await mapWithConcurrency(synthUnits, SYNTH_CONCURRENCY, async (unit, unitIdx) => {
     if (unit.kind === "dialogue" && !synthState.dialogueDisabled && !synthState.switchedToDeepgram) {
       try {
         const sliced = await renderDialogueBatch(unit.indices);
         for (let k = 0; k < unit.indices.length; k++) {
           renderedTurns[unit.indices[k]] = sliced[k];
+          dialogueBatchId[unit.indices[k]] = unitIdx;
         }
         return;
       } catch (error) {
@@ -1517,7 +1519,13 @@ async function main() {
       });
       lastChapter = turn.chapter;
     } else if (i > 0) {
-      const gapMs = computeTurnGapMs(script.turns[i - 1], turn, i);
+      const sameDialogueBatch = dialogueBatchId[i] >= 0 && dialogueBatchId[i] === dialogueBatchId[i - 1];
+      let gapMs = computeTurnGapMs(script.turns[i - 1], turn, i);
+      // Native S3 Pro multi-speaker slices already include natural breath transitions, so keep
+      // intra-batch handoffs gentle (small overlap on reactions, zero extra double-pause).
+      if (sameDialogueBatch) {
+        gapMs = gapMs < 0 ? Math.max(-45, Math.round(gapMs * 0.5)) : Math.min(45, Math.round(gapMs * 0.25));
+      }
       const gapSamples = Math.round((gapMs / 1000) * SAMPLE_RATE);
       if (gapSamples < 0) {
         // Overlap onto the tail of the previous turn while keeping at least 250ms separation from its start.
@@ -1587,8 +1595,8 @@ async function main() {
     mixR[j] += kit.intro.right[j];
   }
   const introTailLen = Math.max(0, kit.intro.length - introLead);
-  const duckGain = 0.45;
-  const duckRamp = Math.min(Math.round(0.25 * SAMPLE_RATE), introTailLen);
+  const duckGain = 0.28;
+  const duckRamp = Math.min(Math.round(0.35 * SAMPLE_RATE), introTailLen);
   const fadeLen = Math.min(Math.round(2.5 * SAMPLE_RATE), introTailLen);
   for (let j = 0; j < introTailLen && introLead + j < totalSamples; j++) {
     const ramp = duckRamp > 0 ? Math.min(1, j / duckRamp) : 1;
@@ -1627,7 +1635,7 @@ async function main() {
       "-i",
       "pipe:0",
       "-af",
-      "loudnorm=I=-16:TP=-1.5:LRA=9",
+      "loudnorm=I=-16:TP=-1.5:LRA=11",
       "-codec:a",
       "libmp3lame",
       "-ar",

@@ -68,8 +68,13 @@ test('directChapter includes retryFeedback and throws descriptive Invalid dialog
   ()=>directChapter({plan:plan.plan,index:0,part:0,previous:''},{config,call:async()=>({model:'writer',data:{turns:[...turns.slice(0,3),{speaker:'B',text:'   ',citations:['src-1']}]}})}),
   /Invalid dialogue scene: turn 4 has empty text/
  );
- const overlapScene=await directChapter({plan:plan.plan,index:0,part:0,previous:''},{config,call:async()=>({model:'writer',data:{turns:turns.map((t,i)=>i===1?{...t,pauseBeforeMs:-120}:t)}})});
+ const overlapScene=await directChapter({plan:plan.plan,index:0,part:0,previous:''},{config,call:async()=>({model:'writer',data:{turns:turns.map((t,i)=>i===1?{...t,text:'Point with inline citation [src-1] .',pauseBeforeMs:-120}:t)}})});
  assert.equal(overlapScene.turns[1].pauseBeforeMs,-120);
+ assert.equal(overlapScene.turns[1].text,'Point with inline citation.');
+ await assert.rejects(
+  ()=>directChapter({plan:plan.plan,index:1,part:1,previous:''},{config,call:async()=>({model:'writer',data:{turns:[...turns.slice(0,3),{speaker:'B',text:'Next chapter: something else.',citations:[]}]}})}),
+  /final scene must end with a sign-off/
+ );
  const twoSources=[...sources,{id:'src-2',title:'Second',url:'https://site/s2',evidence:'Summary',originalUrls:['https://vendor.test/s2'],upstream:[{url:'https://vendor.test/s2',text}]}];
  const twoTurns=[...turns.slice(0,3),{speaker:'B',text:'Point from second source.',citations:['src-2']}];
  assert.throws(()=>validateAudit({issues:[],centralClaims:claims,turns:twoTurns.map((_,index)=>({index,supported:true,sourceIds:['src-1'],reason:'ok'}))},twoTurns,twoSources),/missing sourceId\(s\) src-2/);
