@@ -31,7 +31,7 @@ function cleanWords(text) {
  *   within the same chapter and character budget)
  * - Single turns for subscribe breaks, chapter openers that don't pair, SFX turns, or oversized turns.
  */
-export function groupDialogueBatches(turns, { maxTurns = 4, maxChars = 1100 } = {}) {
+export function groupDialogueBatches(turns, { maxTurns = 6, maxChars = 1500 } = {}) {
   const units = [];
   let i = 0;
 

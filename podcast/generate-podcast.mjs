@@ -61,9 +61,10 @@ const CHAPTER_GAP_S = 0.55;
 const HOST_PAN = { A: -0.10, B: 0.10 };
 const VOCAL_MASTER_CHAIN = [
   "highpass=f=75",
-  "equalizer=f=180:t=q:w=1.2:g=1.4",
-  "equalizer=f=3200:t=q:w=1.5:g=-1.0",
-  "equalizer=f=7500:t=q:w=1.0:g=1.0",
+  "equalizer=f=175:t=q:w=1.2:g=1.8",
+  "equalizer=f=3200:t=q:w=1.5:g=-1.4",
+  "equalizer=f=7500:t=q:w=1.0:g=0.8",
+  "aecho=0.8:0.88:18|31:0.05|0.025",
   "acompressor=threshold=-18dB:ratio=1.9:attack=15:release=160:makeup=1.0",
 ].join(",");
 // Synthesis requests run this many at a time. Fish pay-as-you-go / free accounts allow
@@ -202,18 +203,16 @@ const DEFAULT_VOICES = {
     role: "Lead Tech Editor",
     deepgramVoice: process.env.DEEPGRAM_VOICE_A || "aura-2-thalia-en",
     deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_A || 1.03),
-    // Fish Official "Sarah" (2.88M+ uses) — warm, engaged conversational female host.
-    fishId: process.env.FISH_VOICE_A || "933563129e564b19a115bedd57b7406a",
-    fishSpeed: Number(process.env.FISH_SPEED_A || 1.04),
+    fishId: process.env.FISH_VOICE_A || "b545c585f631496c914815291da4e893",
+    fishSpeed: Number(process.env.FISH_SPEED_A || 1.02),
   },
   B: {
     name: "Alok Nair",
     role: "Systems & Infrastructure Analyst",
     deepgramVoice: process.env.DEEPGRAM_VOICE_B || "aura-2-hermes-en",
     deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_B || 1.06),
-    // Fish Official "Ethan" (814k+ uses) — curious, authoritative technical explainer.
-    fishId: process.env.FISH_VOICE_B || "536d3a5e000945adb7038665781a4aca",
-    fishSpeed: Number(process.env.FISH_SPEED_B || 1.02),
+    fishId: process.env.FISH_VOICE_B || "b9566ee13b074cc9afe09caf9fd47ec7",
+    fishSpeed: Number(process.env.FISH_SPEED_B || 1.01),
   },
 };
 
@@ -1432,27 +1431,31 @@ async function main() {
     synthState.usedProviders.add("fish");
     dialogueScenesUsed++;
 
-    return slices.map((slice) => {
-      const startSample = Math.max(0, Math.min(decoded.length, Math.round(slice.startSec * SAMPLE_RATE)));
-      const endSample = Math.max(startSample, Math.min(decoded.length, Math.round(slice.endSec * SAMPLE_RATE)));
-      return applyEdgeFades(decoded.subarray(startSample, endSample), 14);
+    const uncut = applyEdgeFades(decoded, 14);
+    const spans = slices.map((slice, k) => {
+      const startSample = Math.max(0, Math.min(uncut.length, Math.round(slice.startSec * SAMPLE_RATE)));
+      const endSample = Math.max(startSample, Math.min(uncut.length, Math.round(slice.endSec * SAMPLE_RATE)));
+      return {
+        idx: indices[k],
+        speakerKey: batchTurns[k].speaker,
+        startSample,
+        endSample,
+      };
     });
+    return { uncut, spans };
   }
 
   const synthUnits = dialogueModeEnabled
     ? groupDialogueBatches(script.turns)
     : script.turns.map((_, idx) => ({ kind: "single", indices: [idx] }));
   const renderedTurns = new Array(script.turns.length);
-  const dialogueBatchId = new Array(script.turns.length).fill(-1);
+  const uncutScenesByFirstTurn = new Map();
 
-  await mapWithConcurrency(synthUnits, SYNTH_CONCURRENCY, async (unit, unitIdx) => {
+  await mapWithConcurrency(synthUnits, SYNTH_CONCURRENCY, async (unit) => {
     if (unit.kind === "dialogue" && !synthState.dialogueDisabled && !synthState.switchedToDeepgram) {
       try {
-        const sliced = await renderDialogueBatch(unit.indices);
-        for (let k = 0; k < unit.indices.length; k++) {
-          renderedTurns[unit.indices[k]] = sliced[k];
-          dialogueBatchId[unit.indices[k]] = unitIdx;
-        }
+        const scene = await renderDialogueBatch(unit.indices);
+        uncutScenesByFirstTurn.set(unit.indices[0], scene);
         return;
       } catch (error) {
         dialogueScenesFallbacks++;
@@ -1487,10 +1490,11 @@ async function main() {
     : manifestProvider === "deepgram"
       ? deepgramModelLabel
       : activeFishModel;
-  const dialogueSummary = dialogueScenesUsed > 0 ? `, ${dialogueScenesUsed} multi-speaker scenes` : "";
+  const dialogueSummary = dialogueScenesUsed > 0 ? `, ${dialogueScenesUsed} uncut multi-speaker scenes` : "";
   log(`Voiced ${script.turns.length} turns in ${((Date.now() - synthStarted) / 1000).toFixed(0)}s (${manifestProvider}${dialogueSummary}, ${SYNTH_CONCURRENCY} in flight; speech cache ${speechHits} hits, ${speechMisses} misses)`);
 
-  // Plan stereo timeline with natural micro-pauses and subtle conversational overlaps.
+  // Plan stereo timeline: uncut multi-speaker scenes preserve S3 Pro's native conversational timing
+  // with smooth stereo pan sweeps; single turns use natural micro-pauses & reaction overlaps.
   let cursorSamples = introLead;
   let prevTurnStart = introLead;
   const dialoguePlacements = [];
@@ -1500,7 +1504,6 @@ async function main() {
     const turn = script.turns[i];
     const speakerKey = turn.speaker;
     const voice = DEFAULT_VOICES[speakerKey];
-    const trimmed = renderedTurns[i];
     let turnStart = cursorSamples;
 
     if (turn.segment === "subscribe" && script.turns[i - 1]?.segment !== "subscribe") {
@@ -1519,16 +1522,9 @@ async function main() {
       });
       lastChapter = turn.chapter;
     } else if (i > 0) {
-      const sameDialogueBatch = dialogueBatchId[i] >= 0 && dialogueBatchId[i] === dialogueBatchId[i - 1];
-      let gapMs = computeTurnGapMs(script.turns[i - 1], turn, i);
-      // Native S3 Pro multi-speaker slices already include natural breath transitions, so keep
-      // intra-batch handoffs gentle (small overlap on reactions, zero extra double-pause).
-      if (sameDialogueBatch) {
-        gapMs = gapMs < 0 ? Math.max(-45, Math.round(gapMs * 0.5)) : Math.min(45, Math.round(gapMs * 0.25));
-      }
+      const gapMs = computeTurnGapMs(script.turns[i - 1], turn, i);
       const gapSamples = Math.round((gapMs / 1000) * SAMPLE_RATE);
       if (gapSamples < 0) {
-        // Overlap onto the tail of the previous turn while keeping at least 250ms separation from its start.
         const minStart = prevTurnStart + Math.round(0.25 * SAMPLE_RATE);
         turnStart = Math.max(minStart, cursorSamples + gapSamples);
       } else {
@@ -1536,10 +1532,40 @@ async function main() {
       }
     }
 
+    const uncutScene = uncutScenesByFirstTurn.get(i);
+    if (uncutScene) {
+      dialoguePlacements.push({ kind: "scene", samples: uncutScene.uncut, start: turnStart, spans: uncutScene.spans });
+      for (const span of uncutScene.spans) {
+        const t = script.turns[span.idx];
+        const tVoice = DEFAULT_VOICES[span.speakerKey];
+        const tStartMs = Math.round(((turnStart + span.startSample) / SAMPLE_RATE) * 1000);
+        const tEndMs = Math.round(((turnStart + span.endSample) / SAMPLE_RATE) * 1000);
+        transcriptTurns.push({
+          id: span.idx + 1,
+          speaker: tVoice.name,
+          speakerRole: tVoice.role,
+          speakerKey: span.speakerKey,
+          chapter: t.chapter || lastChapter,
+          startMs: tStartMs,
+          endMs: tEndMs,
+          text: stripDeliveryTags(t.text),
+          citations: t.citations || [],
+          ...(t.segment === "subscribe" ? { segment: "subscribe" } : {}),
+        });
+        log(`  Turn ${span.idx + 1}/${script.turns.length} (${tVoice.name}): ${((tEndMs - tStartMs) / 1000).toFixed(1)}s`);
+      }
+      const lastSpan = uncutScene.spans[uncutScene.spans.length - 1];
+      prevTurnStart = turnStart + (lastSpan?.startSample ?? 0);
+      cursorSamples = Math.max(cursorSamples, turnStart + uncutScene.uncut.length);
+      i = uncutScene.spans[uncutScene.spans.length - 1].idx;
+      continue;
+    }
+
+    const trimmed = renderedTurns[i];
     const startMs = Math.round((turnStart / SAMPLE_RATE) * 1000);
     const turnEnd = turnStart + trimmed.length;
     const endMs = Math.round((turnEnd / SAMPLE_RATE) * 1000);
-    dialoguePlacements.push({ samples: trimmed, start: turnStart, speakerKey });
+    dialoguePlacements.push({ kind: "single", samples: trimmed, start: turnStart, speakerKey });
     prevTurnStart = turnStart;
     cursorSamples = Math.max(cursorSamples, turnEnd);
 
@@ -1564,15 +1590,41 @@ async function main() {
   kitPlacements.push({ clip: kit.outro, start: outroStart });
   const totalSamples = Math.max(outroStart + kit.outro.length, kit.intro.length);
 
-  // Build stereo dialogue stem with subtle L/R desk panning, then master vocals independently of the music kit.
+  // Build stereo dialogue stem with subtle L/R desk panning (smooth 120ms cosine sweeps for uncut scenes),
+  // then master vocals independently of the music kit.
   const rawDialL = new Float32Array(totalSamples);
   const rawDialR = new Float32Array(totalSamples);
-  for (const { samples, start, speakerKey } of dialoguePlacements) {
-    const { left: gL, right: gR } = panGains(HOST_PAN[speakerKey] ?? 0);
+  const panRampSamples = Math.round(0.12 * SAMPLE_RATE);
+  for (const placement of dialoguePlacements) {
+    const { samples, start } = placement;
     const limit = Math.min(samples.length, totalSamples - start);
-    for (let j = 0; j < limit; j++) {
-      rawDialL[start + j] += samples[j] * gL;
-      rawDialR[start + j] += samples[j] * gR;
+    if (placement.kind === "scene" && placement.spans?.length) {
+      let spanIdx = 0;
+      for (let j = 0; j < limit; j++) {
+        while (spanIdx + 1 < placement.spans.length && j >= placement.spans[spanIdx + 1].startSample) {
+          spanIdx++;
+        }
+        const curSpan = placement.spans[spanIdx];
+        let pan = HOST_PAN[curSpan.speakerKey] ?? 0;
+        if (spanIdx > 0) {
+          const prevSpan = placement.spans[spanIdx - 1];
+          const dist = j - curSpan.startSample;
+          if (dist < panRampSamples) {
+            const t = 0.5 - 0.5 * Math.cos((Math.PI * dist) / panRampSamples);
+            const prevPan = HOST_PAN[prevSpan.speakerKey] ?? 0;
+            pan = prevPan + (pan - prevPan) * t;
+          }
+        }
+        const { left: gL, right: gR } = panGains(pan);
+        rawDialL[start + j] += samples[j] * gL;
+        rawDialR[start + j] += samples[j] * gR;
+      }
+    } else {
+      const { left: gL, right: gR } = panGains(HOST_PAN[placement.speakerKey] ?? 0);
+      for (let j = 0; j < limit; j++) {
+        rawDialL[start + j] += samples[j] * gL;
+        rawDialR[start + j] += samples[j] * gR;
+      }
     }
   }
   dialoguePlacements.length = 0;
