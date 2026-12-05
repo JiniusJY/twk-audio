@@ -23,14 +23,14 @@ node generate.mjs --sample "Nvidia reported revenue of 40 billion dollars." --vo
 
 Other options are `--shard 0/3` (split a backfill across parallel workers), `--max-minutes`, `--dtype` (default `fp32`, faster on CPU than `q8`) and `--dry-run`.
 
-Transient errors (timeouts, 429, 5xx) retry with backoff: story fetches, uploads, Fish TTS calls and podcast chapter drafting all retry instead of killing the run, and an invalid writer chapter is retried too. Podcast speech uses Fish `s2.1-pro-free` until the free window closes (guard date 1 December 2026), after which synthesis stops with a clear error. To pay for `s2.1-pro`, set `FISH_ALLOW_PAID=1` and `FISH_AUDIO_MODEL=s2.1-pro`. If the plan then rejects the paid model while the free window is still open, the renderer drops to `s2.1-pro-free` for the rest of the run. `--provider kokoro` renders locally with no Fish call.
+Transient errors (timeouts, 429, 5xx) retry with backoff: story fetches, uploads, Fish/Deepgram TTS calls and podcast chapter drafting all retry instead of killing the run, and an invalid writer chapter is retried too. Podcast speech defaults to Fish `s3-pro-free` ($0 under fair use), with automatic Deepgram Aura-2 backup (`DEEPGRAM_API_KEY`) if Fish is unavailable or unconfigured. To pay for `s3-pro`, set `FISH_ALLOW_PAID=1` and `FISH_AUDIO_MODEL=s3-pro`; if the plan rejects a paid model, the renderer drops to `s3-pro-free` for the rest of the run. Pass `--provider deepgram` to use Deepgram directly.
 
-Podcast renders voice turns with a few requests in flight (assembly still follows script order). Tune with `TWK_SYNTH_CONCURRENCY` (default 3, max 6).
+Podcast renders voice turns with a few requests in flight (assembly still follows script order). Tune with `TWK_SYNTH_CONCURRENCY` (default 5, max 10).
 
 ## Podcast publication requests
 
 Final publication uses `podcast/publish.mjs`. API calls have a 30-second deadline;
-each file PUT has a 180-second deadline. Signed-URL requests and identical-byte
+each file PUT has a 180-second deadline and uploads in parallel. Signed-URL requests and identical-byte
 PUTs retry transient failures at most three times, with fresh deadlines. All four
 local files and distinct HTTPS upload targets are checked before the first PUT.
 Bearer tokens, signed URLs and remote error bodies are not included in errors.
@@ -50,20 +50,17 @@ Pure helpers (chunking, trimming, WAV encoding, speech normalization, retry and 
 
 ## Secrets
 
-The workflow needs two repository secrets, `TWK_AUTOMATION_URL` and `AUTOMATION_INGEST_SECRET`. GitHub masks them in logs, and workflows triggered by pull requests from forks don't receive them.
+The workflow needs `TWK_AUTOMATION_URL`, `AUTOMATION_SECRET_PUBLISH` (or `AUTOMATION_INGEST_SECRET`), `NVIDIA_API_KEY`, `FISH_AUDIO_API_KEY` (primary podcast TTS), and `DEEPGRAM_API_KEY` (backup podcast TTS). GitHub masks them in logs, and workflows triggered by pull requests from forks don't receive them.
 
 ### Podcast workflow reuse
 
-The podcast workflow keeps the existing shared `node_modules` cache and also
-restores `.cache/podcast` before generation. It saves a new snapshot after both
-successful and failed generations, so a retry can reuse completed work:
+The podcast workflow uses Node built-ins plus system `ffmpeg` (skipping `npm ci` and the `kokoro-js` download completely) and restores `.cache/podcast` before generation. It saves a new snapshot only when cache entries change (including partial progress after failed runs), so retries reuse completed work while no-op cooldown runs finish in seconds:
 
 - Draft scenes are keyed by the full current plan and request options. The site
   is still asked for the current plan first. Changed plans are drafted afresh;
   metadata and source evidence are not stored in the draft cache.
-- Fish MP3 segments are keyed by normalized speech text, voice, speed, model,
-  and synthesis settings. Changed segments alone need new synthesis. A fallback
-  result is stored under the model actually requested for that response.
+- Fish and Deepgram MP3 segments are keyed by normalized speech text, provider,
+  voice, speed, model, and synthesis settings. Changed segments alone need new synthesis.
 - Cached audio must decode to nonempty finite samples. Invalid entries are
   discarded and synthesized again. Voice settings, order, mix, and publishing
   checks are unchanged. Logs report hit/miss counts.
@@ -78,8 +75,7 @@ credentials. As with other GitHub Actions caches in this public repository,
 assume their contents can be read by repository users: never put secrets or
 unpublished confidential material in this cache.
 
-Both workflows skip ONNX's optional CUDA download on CPU-only GitHub runners.
-The CPU runtime is still installed; Fish remains the production podcast voice.
+Article audio (`article-audio.yml`) skips ONNX's optional CUDA download on CPU-only GitHub runners and keeps Kokoro for article "Listen" narration; podcast episodes use Fish `s3-pro-free` with Deepgram Aura-2 backup.
 
 `node scripts/benchmark-cache.mjs` runs a local mock writer/TTS service, renders
 twice through real ffmpeg, and checks that the warm render makes no writer/TTS

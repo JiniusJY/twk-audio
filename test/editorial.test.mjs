@@ -10,11 +10,16 @@ test('stock prose is rejected',()=>assert.ok(scriptProblems({hosts,turns:[{speak
 test('plain dialogue passes',()=>assert.deepEqual(scriptProblems({hosts,turns:[{speaker:'A',text:'Would you move your inbox?'},{speaker:'B',text:'I would try a spare address first.'}]}),[]));
 
 
-const {assertFreeFish,FREE_FISH_UNTIL}=await import('../podcast/fish-cost-guard.mjs');
-test('free-model guard rejects paid choices and exact/post expiry, accepts just before',()=>{
- assert.doesNotThrow(()=>assertFreeFish('s2.1-pro-free',FREE_FISH_UNTIL-1));
- for(const t of [FREE_FISH_UNTIL,FREE_FISH_UNTIL+1,NaN])assert.throws(()=>assertFreeFish('s2.1-pro-free',t),/expired/);
- assert.throws(()=>assertFreeFish('s2.1-pro',FREE_FISH_UNTIL-1),/Paid Fish/);
+const {assertFreeFish,FREE_FISH_MODEL,isFreeFishModel,assertFishModelAllowed,freeFishFallbackAvailable}=await import('../podcast/fish-cost-guard.mjs');
+test('free-model guard allows s3-pro-free and s2.1-pro-free alias, blocks paid models',()=>{
+ assert.equal(FREE_FISH_MODEL,'s3-pro-free');
+ assert.equal(isFreeFishModel('s3-pro-free'),true);
+ assert.equal(isFreeFishModel('s2.1-pro-free'),true);
+ assert.equal(isFreeFishModel('s3-pro'),false);
+ assert.doesNotThrow(()=>assertFreeFish('s3-pro-free'));
+ assert.doesNotThrow(()=>assertFreeFish('s2.1-pro-free'));
+ assert.throws(()=>assertFreeFish('s3-pro'),/Paid Fish/);
+ assert.throws(()=>assertFreeFish('s2.1-pro'),/Paid Fish/);
 });
 
 test('hosts cannot claim private lives',()=>{
@@ -32,12 +37,10 @@ test('delivery tags are capped but sfx cues are not counted',()=>{
  turns[0].text='Line number zero.';
  assert.ok(!scriptProblems({hosts,turns}).some(p=>/delivery tags/.test(p)));
 });
-const {assertFishModelAllowed,freeFishFallbackAvailable}=await import('../podcast/fish-cost-guard.mjs');
 test('paid Fish needs explicit opt-in and guard errors are permanent',()=>{
- let err; try{assertFishModelAllowed('s2.1-pro',{now:FREE_FISH_UNTIL-1})}catch(e){err=e}
+ let err; try{assertFishModelAllowed('s3-pro')}catch(e){err=e}
  assert.match(err.message,/FISH_ALLOW_PAID/); assert.equal(err.guard,true); assert.equal(err.status,undefined);
- assert.doesNotThrow(()=>assertFishModelAllowed('s2.1-pro',{allowPaid:true,now:FREE_FISH_UNTIL+1}));
- assert.throws(()=>assertFishModelAllowed('s2.1-pro-free',{allowPaid:true,now:FREE_FISH_UNTIL}),/expired/);
- assert.equal(freeFishFallbackAvailable(FREE_FISH_UNTIL-1),true);
- assert.equal(freeFishFallbackAvailable(FREE_FISH_UNTIL),false);
+ assert.doesNotThrow(()=>assertFishModelAllowed('s3-pro',{allowPaid:true}));
+ assert.doesNotThrow(()=>assertFishModelAllowed('s3-pro-free',{allowPaid:false}));
+ assert.equal(freeFishFallbackAvailable(),true);
 });

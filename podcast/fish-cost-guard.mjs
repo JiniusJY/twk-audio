@@ -1,8 +1,9 @@
-// Conservative expiry: vendor states free access through November 30, 2026.
-// After that the free model is refused. Paid synthesis needs an explicit opt-in
-// (FISH_ALLOW_PAID=1 plus FISH_AUDIO_MODEL=s2.1-pro), never a silent fallback.
-export const FREE_FISH_MODEL = 's2.1-pro-free';
-export const FREE_FISH_UNTIL = Date.parse('2026-12-01T00:00:00Z');
+// Fish Audio S3 Pro Free (released 2 December 2026) is $0 under fair-use limits,
+// and s2.1-pro-free automatically routes to s3-pro-free at $0 per Fish docs.
+// Paid models (e.g. s3-pro, s2.1-pro, drama-3) always require explicit opt-in
+// (FISH_ALLOW_PAID=1), never a silent upgrade.
+export const FREE_FISH_MODEL = 's3-pro-free';
+export const FREE_FISH_MODELS = new Set(['s3-pro-free', 's2.1-pro-free']);
 
 function guardError(message) {
   const err = new Error(message);
@@ -10,28 +11,30 @@ function guardError(message) {
   return err;
 }
 
+export function isFreeFishModel(model) {
+  return FREE_FISH_MODELS.has(String(model || '').trim());
+}
+
 export function paidFishAllowed(env = process.env) {
   return env.FISH_ALLOW_PAID === '1';
 }
 
-export function assertFishModelAllowed(model, { allowPaid = false, now = Date.now() } = {}) {
-  if (model === FREE_FISH_MODEL) {
-    if (!Number.isFinite(now) || now >= FREE_FISH_UNTIL) {
-      throw guardError('Verified Fish free window expired; recheck vendor terms, or set FISH_ALLOW_PAID=1 with FISH_AUDIO_MODEL=s2.1-pro, or render with --provider kokoro.');
-    }
+export function assertFishModelAllowed(model, { allowPaid = false } = {}) {
+  const normalized = String(model || '').trim();
+  if (isFreeFishModel(normalized)) {
     return;
   }
   if (!allowPaid) {
-    throw guardError(`Paid Fish synthesis (${model}) blocked; set FISH_ALLOW_PAID=1 to authorise it.`);
+    throw guardError(`Paid Fish synthesis (${normalized || 'unknown'}) blocked; set FISH_ALLOW_PAID=1 to authorise it, use ${FREE_FISH_MODEL}, or fall back to --provider deepgram.`);
   }
 }
 
-/** Backwards-compatible strict check: free model only, inside the free window. */
-export function assertFreeFish(model, now = Date.now()) {
-  assertFishModelAllowed(model, { allowPaid: false, now });
+/** Backwards-compatible strict check: free model only. */
+export function assertFreeFish(model) {
+  assertFishModelAllowed(model, { allowPaid: false });
 }
 
 /** Whether a paid-model auth failure may drop to the free model right now. */
-export function freeFishFallbackAvailable(now = Date.now()) {
-  return Number.isFinite(now) && now < FREE_FISH_UNTIL;
+export function freeFishFallbackAvailable() {
+  return true;
 }

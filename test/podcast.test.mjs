@@ -5,6 +5,8 @@ import {
   stripDeliveryTags,
   stripRedundantResumePrefix,
   splitDeepgramChunks,
+  resolveProviderPlan,
+  synthesizeWithBackup,
   trimSilence,
   encodeWav,
   makeNoteFlipSfx,
@@ -226,4 +228,73 @@ test("splitDeepgramChunks keeps short text intact and splits long multi-sentence
   const unbroken = "a".repeat(250);
   const sliced = splitDeepgramChunks(unbroken, 100);
   assert.deepEqual(sliced.map((s) => s.length), [100, 100, 50]);
+});
+
+test("resolveProviderPlan rejects kokoro and configures Fish primary with Deepgram backup", () => {
+  assert.throws(() => resolveProviderPlan("kokoro", {}), /Unsupported podcast TTS provider/);
+
+  const bothKeys = resolveProviderPlan("fish", {
+    PODCAST_EXECUTION: "github",
+    FISH_AUDIO_API_KEY: "fish-key",
+    DEEPGRAM_API_KEY: "dg-key",
+  });
+  assert.deepEqual(bothKeys, { primary: "fish", deepgramBackup: true, reason: null });
+
+  const deepgramOnly = resolveProviderPlan("fish", {
+    PODCAST_EXECUTION: "github",
+    DEEPGRAM_API_KEY: "dg-key",
+  });
+  assert.equal(deepgramOnly.primary, "deepgram");
+  assert.equal(deepgramOnly.deepgramBackup, false);
+  assert.match(deepgramOnly.reason, /Deepgram Aura-2 backup/);
+
+  assert.throws(
+    () => resolveProviderPlan("fish", { PODCAST_EXECUTION: "github" }),
+    /requires direct FISH_AUDIO_API_KEY or DEEPGRAM_API_KEY/,
+  );
+  assert.throws(
+    () => resolveProviderPlan("deepgram", { PODCAST_EXECUTION: "github", FISH_AUDIO_API_KEY: "fish-key" }),
+    /requires direct DEEPGRAM_API_KEY/,
+  );
+});
+
+test("synthesizeWithBackup switches to Deepgram for the failing turn and all remaining turns", async () => {
+  const state = {
+    primary: "fish",
+    deepgramBackup: true,
+    switchedToDeepgram: false,
+    usedProviders: new Set(),
+  };
+  const warnings = [];
+  let fishCalls = 0;
+  let deepgramCalls = 0;
+
+  const first = await synthesizeWithBackup({
+    state,
+    renderFish: async () => { fishCalls++; return new Float32Array([0.1]); },
+    renderDeepgram: async () => { deepgramCalls++; return new Float32Array([0.2]); },
+    warn: (m) => warnings.push(m),
+  });
+  assert.deepEqual(Array.from(first), [new Float32Array([0.1])[0]]);
+
+  const second = await synthesizeWithBackup({
+    state,
+    renderFish: async () => { fishCalls++; throw new Error("Fish Audio 503: overloaded"); },
+    renderDeepgram: async () => { deepgramCalls++; return new Float32Array([0.2]); },
+    warn: (m) => warnings.push(m),
+  });
+  assert.deepEqual(Array.from(second), [new Float32Array([0.2])[0]]);
+  assert.equal(state.switchedToDeepgram, true);
+
+  const third = await synthesizeWithBackup({
+    state,
+    renderFish: async () => { fishCalls++; return new Float32Array([0.1]); },
+    renderDeepgram: async () => { deepgramCalls++; return new Float32Array([0.3]); },
+    warn: (m) => warnings.push(m),
+  });
+  assert.deepEqual(Array.from(third), [new Float32Array([0.3])[0]]);
+  assert.equal(fishCalls, 2);
+  assert.equal(deepgramCalls, 2);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual([...state.usedProviders].sort(), ["deepgram", "fish"]);
 });

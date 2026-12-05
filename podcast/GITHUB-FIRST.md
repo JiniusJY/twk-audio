@@ -6,9 +6,9 @@ The workflow requests one authenticated `format=source-export` snapshot from TWK
 
 Required encrypted repository secrets:
 - Existing `TWK_AUTOMATION_URL` and `AUTOMATION_INGEST_SECRET`.
-- `NVIDIA_API_KEY` and `FISH_AUDIO_API_KEY`. These must be securely supplied before enabling direct production runs. No credentials belong in source, logs or artifacts.
+- `NVIDIA_API_KEY`, `FISH_AUDIO_API_KEY` (primary TTS), and `DEEPGRAM_API_KEY` (backup TTS). These must be securely supplied before enabling direct production runs. No credentials belong in source, logs or artifacts.
 
-The provider selection is NVIDIA as requested by the owner. The vendor's Developer Program restrictions still apply. There is no AI Gateway fallback, no automatic paid provider, and no bypass of service refusal. If both configured NVIDIA models contribute to writing, no independent reviewer remains and the episode stops rather than reviewing itself. Fish is pinned to `s2.1-pro-free` and stops at the verified free-window cutoff. The free endpoint has fair-use/retention and availability limits.
+The provider selection is NVIDIA as requested by the owner. The vendor's Developer Program restrictions still apply. There is no AI Gateway fallback, no automatic paid provider, and no bypass of service refusal. If both configured NVIDIA models contribute to writing, no independent reviewer remains and the episode stops rather than reviewing itself. Fish defaults to `s3-pro-free` ($0 under fair use; `s2.1-pro-free` routes to `s3-pro-free`), with Deepgram Aura-2 as automatic backup if Fish is unavailable or unconfigured. Paid Fish models require explicit `FISH_ALLOW_PAID=1`.
 
 Release order: website source-export endpoint first, then audio branch with secrets ready. Keep both draft PRs unmerged while preparing. Existing web writer/relay APIs remain for compatibility, but direct-mode jobs do not call them. Existing voices and fixed subscription break are preserved via the runtime source snapshot. Fact checks and audio listening remain required; mocked tests are not a final listening check.
 

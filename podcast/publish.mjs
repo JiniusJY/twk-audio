@@ -71,11 +71,13 @@ export async function publishPodcastFiles({
   // Check all local artifacts before overwriting any remote object.
   const loaded = [];
   for (const [key, filePath, contentType] of files) loaded.push([key, key === "mp3" ? audioBytes : await readFileImpl(filePath), contentType]);
-  for (const [key, bytes, contentType] of loaded) {
-    await request(`Upload ${key}`, uploads[key].signedUrl, {
-      method: "PUT", headers: { "Content-Type": contentType }, body: bytes,
-    }, { timeoutMs: uploadTimeoutMs, retry: true });
-  }
+  await Promise.all(
+    loaded.map(([key, bytes, contentType]) =>
+      request(`Upload ${key}`, uploads[key].signedUrl, {
+        method: "PUT", headers: { "Content-Type": contentType }, body: bytes,
+      }, { timeoutMs: uploadTimeoutMs, retry: true }),
+    ),
+  );
 
   // Completion mutates a shared episode index. A lost response may follow a committed
   // write; repeating the POST is not assumed safe under concurrent episode publication.
