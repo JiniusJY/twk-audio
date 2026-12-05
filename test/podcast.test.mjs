@@ -8,6 +8,12 @@ import {
   resolveProviderPlan,
   synthesizeWithBackup,
   trimSilence,
+  panGains,
+  generateRoomTone,
+  computeTurnGapMs,
+  decodeStereoToFloat32,
+  masterDialogueStereo,
+  resolveFfmpeg,
   encodeWav,
   makeNoteFlipSfx,
   parseRetryAfterMs,
@@ -15,6 +21,12 @@ import {
   mapWithConcurrency,
   draftSceneWithRetry,
 } from "../podcast/generate-podcast.mjs";
+import {
+  groupDialogueBatches,
+  buildMultiSpeakerPayload,
+  parseTimestampedSseStream,
+  alignBatchTurns,
+} from "../podcast/fish-dialogue.mjs";
 
 test("normalizeForSpeech splits fused ALLCAPS compounds", () => {
   assert.equal(normalizeForSpeech("NSANet is down"), "N S A Net is down");
@@ -297,4 +309,82 @@ test("synthesizeWithBackup switches to Deepgram for the failing turn and all rem
   assert.equal(deepgramCalls, 2);
   assert.equal(warnings.length, 1);
   assert.deepEqual([...state.usedProviders].sort(), ["deepgram", "fish"]);
+});
+
+test("normalizeForSpeech s3 mode preserves scoped tags and avoids Kokoro hacks while fixing APAC/niche terms", () => {
+  const input = "[dry] In ASEAN, Singtel raised S$12M for <emphasis>kubectl</emphasis> over Wi-Fi and JSON ($4.5M).";
+  const s3 = normalizeForSpeech(input, { mode: "s3" });
+  assert.equal(
+    s3,
+    "[dry] In ah-see-an, Sing-tel raised 12 million Singapore dollars for <emphasis>kube control</emphasis> over Wi-Fi and JSON ($4.5M).",
+  );
+  assert.equal(
+    stripDeliveryTags("[chuckles] That <emphasis>really</emphasis> is <soft>wild</soft>."),
+    "That really is wild.",
+  );
+});
+
+test("studio DSP helpers produce balanced stereo panning, subtle room tone, natural overlaps, and valid mastered output", async () => {
+  const leftPan = panGains(-0.10);
+  const rightPan = panGains(0.10);
+  const centerPan = panGains(0);
+  assert.ok(leftPan.left > leftPan.right);
+  assert.ok(rightPan.right > rightPan.left);
+  assert.ok(Math.abs(centerPan.left - 1) < 1e-6 && Math.abs(centerPan.right - 1) < 1e-6);
+
+  const room = generateRoomTone(4410);
+  assert.equal(room.left.length, 4410);
+  assert.equal(room.right.length, 4410);
+  assert.ok(room.left.every((s) => Number.isFinite(s) && Math.abs(s) < 0.005));
+
+  assert.equal(computeTurnGapMs({ speaker: "A", text: "It costs four billion." }, { speaker: "B", text: "Wait, really?" }, 2), -85);
+  assert.equal(computeTurnGapMs({ speaker: "A", text: "Line one." }, { speaker: "B", text: "Line two.", pauseBeforeMs: -140 }, 2), -140);
+  assert.ok(computeTurnGapMs({ speaker: "A", text: "Why did it fail?" }, { speaker: "B", text: "Because the cache expired under load." }, 3) < 130);
+
+  const ffmpeg = await resolveFfmpeg();
+  const { readFile } = await import("node:fs/promises");
+  const kitBytes = await readFile("podcast/kit/midroll.mp3");
+  const stereo = await decodeStereoToFloat32(ffmpeg, kitBytes, "mp3");
+  assert.ok(stereo.length > 20_000);
+  const mastered = await masterDialogueStereo(ffmpeg, stereo.left.subarray(0, 8820), stereo.right.subarray(0, 8820));
+  assert.equal(mastered.left.length, 8820);
+  assert.ok(mastered.left.every(Number.isFinite) && mastered.right.every(Number.isFinite));
+});
+
+test("fish-dialogue groups multi-speaker scenes, parses SSE timestamps, and aligns per-turn slices", () => {
+  const turns = [
+    { speaker: "A", chapter: "01. Intro", text: "First point about Singapore chips." },
+    { speaker: "B", text: "Second point on GPU memory." },
+    { speaker: "A", text: "Third quick reaction." },
+    { speaker: "B", segment: "subscribe", text: "Subscribe to Who Knows." },
+    { speaker: "A", text: "Check the notes [sfx:notes] here." },
+  ];
+  const units = groupDialogueBatches(turns);
+  assert.deepEqual(units, [
+    { kind: "dialogue", indices: [0, 1, 2] },
+    { kind: "single", indices: [3] },
+    { kind: "single", indices: [4] },
+  ]);
+
+  const payload = buildMultiSpeakerPayload(turns.slice(0, 2), { A: { fishId: "vA" }, B: { fishId: "vB" } });
+  assert.deepEqual(payload.reference_id, ["vA", "vB"]);
+  assert.match(payload.text, /^<\|speaker:0\|>First point[\s\S]*\n<\|speaker:1\|>Second point/);
+
+  const sse = [
+    `data: ${JSON.stringify({ audio_base64: Buffer.from("abc").toString("base64"), chunk_seq: 0, chunk_audio_offset_sec: 0, alignment: { audio_duration: 1.5, segments: [{ text: "First point about Singapore chips.", start: 0, end: 1.5 }] } })}`,
+    `data: ${JSON.stringify({ audio_base64: Buffer.from("def").toString("base64"), chunk_seq: 1, chunk_audio_offset_sec: 1.6, alignment: { audio_duration: 1.4, segments: [{ text: "Second point on GPU memory.", start: 0, end: 1.4 }] } })}`,
+    `data: [DONE]`,
+  ].join("\n");
+  const parsed = parseTimestampedSseStream(sse);
+  assert.equal(parsed.audio.toString(), "abcdef");
+  assert.equal(parsed.segments.length, 2);
+
+  const slices = alignBatchTurns(turns.slice(0, 2), parsed.segments, 3.0);
+  assert.ok(slices && slices.length === 2);
+  assert.equal(slices[0].startSec, 0);
+  assert.ok(slices[0].endSec > 1.4 && slices[0].endSec < 1.7);
+  assert.equal(slices[1].endSec, 3.0);
+
+  // Unmatched gibberish alignment must safely return null so caller falls back to per-turn TTS.
+  assert.equal(alignBatchTurns(turns.slice(0, 2), [{ text: "completely unrelated words", start: 0, end: 2 }], 2), null);
 });

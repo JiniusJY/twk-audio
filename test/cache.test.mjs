@@ -41,7 +41,7 @@ test("text, voice, speed, model and synthesis settings invalidate cache", () => 
   const identity = speechIdentity(config);
   const key = cacheKey(identity);
   for (const [field, value] of Object.entries({ text: "New text", voice: "other", speed: 0.95,
-    model: "paid", temperature: 0.8, topP: 0.9, bitrate: 96, schema: 3, sampleRate: 48000 })) {
+    model: "paid", mode: "dialogue", bitrate: 96, schema: 4, sampleRate: 48000 })) {
     assert.notEqual(cacheKey({ ...identity, [field]: value }), key, field);
   }
 });

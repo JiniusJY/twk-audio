@@ -26,6 +26,7 @@ import { directPlan, directChapter, directReview, directRepairTurns, extractIssu
 import { FREE_FISH_MODEL, isFreeFishModel, assertFishModelAllowed, freeFishFallbackAvailable, paidFishAllowed } from "./fish-cost-guard.mjs";
 import { publishPodcastFiles } from "./publish.mjs";
 import { EDITORIAL_VERSION, assertScriptQuality, continuityContext, scriptIdentity } from "./editorial.mjs";
+import { groupDialogueBatches, buildMultiSpeakerPayload, parseTimestampedSseStream, alignBatchTurns } from "./fish-dialogue.mjs";
 import { normalizeForSpeech } from "../pronunciation.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -52,10 +53,19 @@ const { values: args } = parseArgs({
 });
 
 
-const SAMPLE_RATE = 24000;
+const SAMPLE_RATE = 44100;
 const PLAN_SCHEMA = 2;
-const TURN_GAP_S = 0.18;
+const TURN_GAP_S = 0.14;
 const CHAPTER_GAP_S = 0.55;
+// Subtle studio-desk stereo placement: Host A slightly left (-10%), Host B slightly right (+10%).
+const HOST_PAN = { A: -0.10, B: 0.10 };
+const VOCAL_MASTER_CHAIN = [
+  "highpass=f=75",
+  "equalizer=f=180:t=q:w=1.2:g=1.6",
+  "equalizer=f=3200:t=q:w=1.5:g=-1.2",
+  "equalizer=f=7500:t=q:w=1.0:g=1.0",
+  "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=140:makeup=1.5",
+].join(",");
 // Synthesis requests run this many at a time. Fish pay-as-you-go / free accounts allow
 // 5 concurrent requests, so overlapping 5 turns maximizes throughput without 429 churn
 // while assembly stays in script order.
@@ -192,16 +202,18 @@ const DEFAULT_VOICES = {
     role: "Lead Tech Editor",
     deepgramVoice: process.env.DEEPGRAM_VOICE_A || "aura-2-thalia-en",
     deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_A || 1.03),
-    fishId: process.env.FISH_VOICE_A || "b545c585f631496c914815291da4e893",
-    fishSpeed: Number(process.env.FISH_SPEED_A || 1.06),
+    // Fish Official "Sarah" (2.88M+ uses) — warm, engaged conversational female host.
+    fishId: process.env.FISH_VOICE_A || "933563129e564b19a115bedd57b7406a",
+    fishSpeed: Number(process.env.FISH_SPEED_A || 1.02),
   },
   B: {
     name: "Alok Nair",
     role: "Systems & Infrastructure Analyst",
     deepgramVoice: process.env.DEEPGRAM_VOICE_B || "aura-2-hermes-en",
     deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_B || 1.06),
-    fishId: process.env.FISH_VOICE_B || "b9566ee13b074cc9afe09caf9fd47ec7",
-    fishSpeed: Number(process.env.FISH_SPEED_B || 1.04),
+    // Fish Official "Ethan" (814k+ uses) — curious, authoritative technical explainer.
+    fishId: process.env.FISH_VOICE_B || "536d3a5e000945adb7038665781a4aca",
+    fishSpeed: Number(process.env.FISH_SPEED_B || 1.01),
   },
 };
 
@@ -249,7 +261,7 @@ function runFfmpeg(ffmpegPath, ffmpegArgs, { inputBuffer = null, captureStdout =
   });
 }
 
-/** Decode any audio buffer (e.g., Deepgram/Fish MP3) to mono 24kHz Float32Array via ffmpeg pipes (zero temp files). */
+/** Decode any audio buffer (e.g., Deepgram/Fish MP3) to mono 44.1kHz Float32Array via ffmpeg pipes (zero temp files). */
 async function decodeAudioToFloat32(ffmpegPath, _tmpDir, _index, audioBuffer, ext = "mp3", { tempo = 1 } = {}) {
   const clampedTempo = Number.isFinite(tempo) ? Math.max(0.9, Math.min(1.15, tempo)) : 1;
   const filterArgs = Math.abs(clampedTempo - 1) > 0.005 ? ["-af", `atempo=${clampedTempo.toFixed(3)}`] : [];
@@ -278,20 +290,191 @@ async function decodeAudioToFloat32(ffmpegPath, _tmpDir, _index, audioBuffer, ex
   return new Float32Array(aligned.buffer, aligned.byteOffset, Math.floor(aligned.byteLength / 4));
 }
 
-function trimSilence(samples, threshold = 0.008) {
+/** Decode a stereo kit clip (intro/midroll/outro) to 44.1kHz stereo Float32Arrays without collapsing its stereo image. */
+async function decodeStereoToFloat32(ffmpegPath, audioBuffer, ext = "mp3") {
+  const raw = await runFfmpeg(
+    ffmpegPath,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      ext,
+      "-i",
+      "pipe:0",
+      "-ac",
+      "2",
+      "-ar",
+      String(SAMPLE_RATE),
+      "-f",
+      "f32le",
+      "pipe:1",
+    ],
+    { inputBuffer: audioBuffer, captureStdout: true },
+  );
+  const aligned = raw.byteOffset % 4 === 0 ? raw : Buffer.from(raw);
+  const interleaved = new Float32Array(aligned.buffer, aligned.byteOffset, Math.floor(aligned.byteLength / 4));
+  const frames = Math.floor(interleaved.length / 2);
+  const left = new Float32Array(frames);
+  const right = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) {
+    left[i] = interleaved[i * 2];
+    right[i] = interleaved[i * 2 + 1];
+  }
+  return { left, right, length: frames };
+}
+
+function interleaveStereo(left, right) {
+  const frames = Math.min(left.length, right.length);
+  const interleaved = new Float32Array(frames * 2);
+  for (let i = 0; i < frames; i++) {
+    interleaved[i * 2] = left[i];
+    interleaved[i * 2 + 1] = right[i];
+  }
+  return Buffer.from(interleaved.buffer, interleaved.byteOffset, interleaved.byteLength);
+}
+
+/** Apply studio broadcast vocal mastering (HPF, warmth EQ, de-harsh dip, air shelf, gentle glue compression) to dialogue stems only. */
+async function masterDialogueStereo(ffmpegPath, left, right) {
+  const input = interleaveStereo(left, right);
+  const raw = await runFfmpeg(
+    ffmpegPath,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "f32le",
+      "-ar",
+      String(SAMPLE_RATE),
+      "-ac",
+      "2",
+      "-i",
+      "pipe:0",
+      "-af",
+      VOCAL_MASTER_CHAIN,
+      "-ac",
+      "2",
+      "-ar",
+      String(SAMPLE_RATE),
+      "-f",
+      "f32le",
+      "pipe:1",
+    ],
+    { inputBuffer: input, captureStdout: true },
+  );
+  const aligned = raw.byteOffset % 4 === 0 ? raw : Buffer.from(raw);
+  const interleaved = new Float32Array(aligned.buffer, aligned.byteOffset, Math.floor(aligned.byteLength / 4));
+  const frames = Math.min(left.length, Math.floor(interleaved.length / 2));
+  const outL = new Float32Array(left.length);
+  const outR = new Float32Array(right.length);
+  for (let i = 0; i < frames; i++) {
+    outL[i] = interleaved[i * 2];
+    outR[i] = interleaved[i * 2 + 1];
+  }
+  return { left: outL, right: outR };
+}
+
+/** Equal-power stereo pan law normalised so pan=0 gives (1, 1). pan in [-1, 1]. */
+function panGains(pan = 0) {
+  const clamped = Math.max(-1, Math.min(1, Number(pan) || 0));
+  const angle = ((clamped + 1) * Math.PI) / 4;
+  return {
+    left: Math.cos(angle) * Math.SQRT2,
+    right: Math.sin(angle) * Math.SQRT2,
+  };
+}
+
+function applyEdgeFades(samples, fadeMs = 10) {
+  const out = new Float32Array(samples);
+  const fadeSamples = Math.min(Math.floor(out.length / 2), Math.round((fadeMs / 1000) * SAMPLE_RATE));
+  for (let i = 0; i < fadeSamples; i++) {
+    const g = i / fadeSamples;
+    out[i] *= g;
+    out[out.length - 1 - i] *= g;
+  }
+  return out;
+}
+
+function trimSilence(samples, threshold = 0.006) {
+  if (!samples.length) return samples;
   let start = 0;
   let end = samples.length - 1;
   while (start < end && Math.abs(samples[start]) < threshold) start++;
   while (end > start && Math.abs(samples[end]) < threshold) end--;
-  const pad = Math.round(SAMPLE_RATE * 0.025);
-  return samples.subarray(Math.max(0, start - pad), Math.min(samples.length, end + pad + 1));
+  // Keep 55ms of natural breath tail and apply smooth 10ms edge fades to avoid hard digital chops.
+  const pad = Math.round(SAMPLE_RATE * 0.055);
+  const sliced = samples.subarray(Math.max(0, start - pad), Math.min(samples.length, end + pad + 1));
+  return applyEdgeFades(sliced, 10);
 }
 
-function silence(seconds) {
-  return new Float32Array(Math.round(SAMPLE_RATE * seconds));
+/**
+ * Generates an ultra-subtle warm pink-filtered studio room tone (~ -60 dBFS) so gaps
+ * between hosts never drop to dead digital silence. Deterministic for cache/replay parity.
+ */
+function generateRoomTone(numSamples, { seed = 4201, level = 0.00085 } = {}) {
+  const left = new Float32Array(numSamples);
+  const right = new Float32Array(numSamples);
+  let s = seed >>> 0;
+  const rand = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return (s / 0xffffffff) * 2 - 1;
+  };
+  let lpL = 0;
+  let lpR = 0;
+  let lp2L = 0;
+  let lp2R = 0;
+  const fade = Math.min(Math.floor(numSamples / 4), Math.round(0.35 * SAMPLE_RATE));
+  for (let i = 0; i < numSamples; i++) {
+    // Shared room body + tiny stereo decorrelation, double low-passed to warm studio air (<1.2kHz).
+    const common = rand();
+    lpL = lpL * 0.90 + (common * 0.8 + rand() * 0.2) * 0.10;
+    lpR = lpR * 0.90 + (common * 0.8 + rand() * 0.2) * 0.10;
+    lp2L = lp2L * 0.82 + lpL * 0.18;
+    lp2R = lp2R * 0.82 + lpR * 0.18;
+    let env = 1;
+    if (fade > 0 && i < fade) env = i / fade;
+    else if (fade > 0 && i > numSamples - fade) env = (numSamples - i) / fade;
+    left[i] = lp2L * level * env;
+    right[i] = lp2R * level * env;
+  }
+  return { left, right };
 }
 
-/** Synthesises a subtle, realistic two-flick paper/note-flip sound effect at 24kHz. */
+const QUICK_REACTION_RE = /^(?:(?:\[(?:chuckles|laughs|laughing|sighs|amused|surprised)\]\s*)+|(?:wait|hold on|hang on|right|oh|ha|haha|exactly|no way|seriously|really|yeah|true|fair|ouch|wow)\b)/i;
+
+/**
+ * Computes natural conversational turn spacing in milliseconds.
+ * Supports negative values (-180..0 ms) for subtle studio-style overlaps on quick reactions.
+ */
+function computeTurnGapMs(prevTurn, turn, turnIndex) {
+  if (Number.isFinite(turn?.pauseBeforeMs)) {
+    return Math.max(-180, Math.min(1500, Math.round(turn.pauseBeforeMs)));
+  }
+  const cleanText = stripDeliveryTags(turn?.text || "");
+  const wordCount = cleanText ? cleanText.split(/\s+/).length : 0;
+  const isDifferentSpeaker = prevTurn && prevTurn.speaker !== turn?.speaker;
+  if (
+    isDifferentSpeaker
+    && prevTurn.segment !== "subscribe"
+    && turn?.segment !== "subscribe"
+    && wordCount > 0
+    && wordCount <= 6
+    && QUICK_REACTION_RE.test(String(turn?.text || "").trim())
+  ) {
+    return -85;
+  }
+  const prevClean = stripDeliveryTags(prevTurn?.text || "");
+  if (prevClean.endsWith("?")) {
+    return 100 + ((turnIndex * 17) % 25);
+  }
+  if (prevClean.length > 220) {
+    return 175 + ((turnIndex * 23) % 35);
+  }
+  return 125 + ((turnIndex * 29) % 45);
+}
+
+/** Synthesises a subtle, realistic two-flick paper/note-flip sound effect. */
 function makeNoteFlipSfx() {
   const durationS = 0.34;
   const len = Math.round(SAMPLE_RATE * durationS);
@@ -310,8 +493,8 @@ function makeNoteFlipSfx() {
     const env2 = t >= 0.16 && t <= 0.32 ? Math.sin(((t - 0.16) / 0.16) * Math.PI) : 0;
     const white = rand();
     // Band-pass shape (~1.2kHz-4.5kHz) for crisp paper texture without harsh hiss
-    lpPrev = lpPrev * 0.68 + white * 0.32;
-    const hp = lpPrev - hpPrev * 0.85;
+    lpPrev = lpPrev * 0.78 + white * 0.22;
+    const hp = lpPrev - hpPrev * 0.88;
     hpPrev = lpPrev;
     out[i] = hp * (env1 + env2) * 0.09;
   }
@@ -345,9 +528,13 @@ function encodeWav(parts) {
   return buffer;
 }
 
-/** Strip Fish Audio delivery tags like [chuckles], [sighs], [pauses] for Deepgram TTS and written transcripts. */
+/** Strip Fish Audio [bracket] delivery tags and S3 Pro paired scoped tags (<emphasis>, <soft>, etc.) for Deepgram TTS and written transcripts. */
 function stripDeliveryTags(text) {
-  return text.replace(/\[[^\]]{1,32}\]\s*/g, "").replace(/\s+/g, " ").trim();
+  return String(text || "")
+    .replace(/\[[^\]]{1,48}\]\s*/g, "")
+    .replace(/<\/?(?:emphasis|soft|slow|fast|whisper|forceful|stress)>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 const REDUNDANT_RESUME_RE = /^(?:(?:\[[^\]]{1,32}\]\s*)*)(?:(?:right|alright|all right|okay|ok|so|now|anyway)[.,!?\s]+)*(?:let['’]?s\s+get\s+)?(?:right\s+)?back\s+to\s+it[.!?,:\s—-]*/i;
@@ -494,7 +681,7 @@ function synthDeepgramWithRetry(text, voiceModel) {
   return withRetry(() => synthDeepgram(text, voiceModel), { attempts: 4, baseMs: 2000, label: "Deepgram TTS" });
 }
 
-async function synthFish(text, referenceId, speed = 1.05) {
+async function synthFish(text, referenceId, speed = 1.02) {
   const requestedModel = activeFishModel;
   assertFishModelAllowed(requestedModel, { allowPaid: paidFishAllowed() });
   const apiKey = process.env.FISH_AUDIO_API_KEY?.trim();
@@ -510,9 +697,10 @@ async function synthFish(text, referenceId, speed = 1.05) {
         text,
         reference_id: referenceId,
         format: "mp3",
+        sample_rate: SAMPLE_RATE,
         mp3_bitrate: 128,
-        temperature: 0.84,
-        top_p: 0.86,
+        normalize: true,
+        language: "en",
         prosody: {
           speed,
           volume: 0,
@@ -552,8 +740,8 @@ async function synthFish(text, referenceId, speed = 1.05) {
       text,
       referenceId,
       model: requestedModel,
-      temperature: 0.84,
-      topP: 0.86,
+      temperature: 0.68,
+      topP: 0.78,
       speed,
     }),
     signal: AbortSignal.timeout(120_000),
@@ -567,6 +755,50 @@ async function synthFish(text, referenceId, speed = 1.05) {
     throw err;
   }
   return { audio: Buffer.from(await res.arrayBuffer()), model: requestedModel };
+}
+
+/**
+ * Calls Fish Audio S3 Pro multi-speaker dialogue synthesis with word-level timestamps.
+ * Returns { audio, segments, audioDuration, model } or throws an error with `unsupportedDialogue: true`
+ * if the endpoint rejects multi-speaker arrays so the caller cleanly falls back to per-turn TTS.
+ */
+async function synthFishDialogueStream(payload) {
+  const requestedModel = activeFishModel;
+  assertFishModelAllowed(requestedModel, { allowPaid: paidFishAllowed() });
+  const apiKey = process.env.FISH_AUDIO_API_KEY?.trim();
+  if (!apiKey) {
+    const err = new Error("Direct FISH_AUDIO_API_KEY required for multi-speaker dialogue stream");
+    err.unsupportedDialogue = true;
+    throw err;
+  }
+  const res = await fetch("https://api.fish.audio/v1/tts/stream/with-timestamp", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      model: requestedModel,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(150_000),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    const err = new Error(`Fish Audio dialogue ${res.status}: ${body.slice(0, 200)}`);
+    err.status = res.status;
+    err.retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+    if (res.status === 400 || res.status === 404 || res.status === 422) {
+      err.unsupportedDialogue = true;
+    }
+    throw err;
+  }
+  const sseText = await res.text();
+  const parsed = parseTimestampedSseStream(sseText);
+  if (!parsed.audio.length || !parsed.segments.length) {
+    const err = new Error("Fish Audio dialogue stream returned empty audio or alignment");
+    err.alignmentMiss = true;
+    throw err;
+  }
+  return { ...parsed, model: requestedModel };
 }
 
 async function synthFishWithRetry(...input) {
@@ -1006,37 +1238,46 @@ async function main() {
   }
 
   const ffmpegPath = await resolveFfmpeg();
-  const pcmParts = [];
   const transcriptTurns = [];
   const chapters = [];
-  let cursorSamples = 0;
   let lastChapter = null;
 
   const kitEntries = await Promise.all(
     ["intro", "midroll", "outro"].map(async (name) => [
       name,
-      await decodeAudioToFloat32(ffmpegPath, null, `kit-${name}`, await readFile(path.join(KIT_DIR, `${name}.mp3`)), "mp3"),
+      await decodeStereoToFloat32(ffmpegPath, await readFile(path.join(KIT_DIR, `${name}.mp3`)), "mp3"),
     ]),
   );
   const kit = Object.fromEntries(kitEntries);
   // The intro's first INTRO_LEAD_S play alone; the rest is mixed under the opening lines below.
   const introLead = Math.min(kit.intro.length, Math.round(INTRO_LEAD_S * SAMPLE_RATE));
-  pcmParts.push(kit.intro.slice(0, introLead));
-  cursorSamples += introLead;
 
-  // Synthesis dominates render time, so all turns are voiced first with a few requests in
-  // flight, then assembled in script order. Assembly (gaps, kit, timestamps) is unchanged.
+  // Synthesis dominates render time, so turns/scenes are voiced first with a few requests in
+  // flight, then assembled in script order with exact millisecond timestamps.
   const synthStarted = Date.now();
   let speechHits = 0;
   let speechMisses = 0;
+  let dialogueScenesUsed = 0;
+  let dialogueScenesFallbacks = 0;
+  const isDirectFish = Boolean(process.env.FISH_AUDIO_API_KEY?.trim());
+  const isS3Model = /^s3-/i.test(activeFishModel);
+  const dialogueModeEnabled = (
+    providerPlan.primary === "fish"
+    && isDirectFish
+    && String(process.env.FISH_DIALOGUE_MODE || "auto").toLowerCase() !== "off"
+    && /^(?:s3-|s2|drama-)/i.test(activeFishModel)
+  );
   const synthState = {
     primary: providerPlan.primary,
     deepgramBackup: providerPlan.deepgramBackup,
     switchedToDeepgram: false,
+    dialogueDisabled: !dialogueModeEnabled,
+    dialogueDisabledLogged: false,
     usedProviders: new Set(),
   };
 
-  async function renderSegmentDeepgram(speechText, voice, turn, i, sIdx) {
+  async function renderSegmentDeepgram(rawSeg, voice, turn, i, sIdx) {
+    const speechText = normalizeForSpeech(rawSeg, { mode: "full" });
     const cleanText = stripDeliveryTags(speechText);
     if (!cleanText) return new Float32Array(0);
     const tempo = Number.isFinite(turn.speed) ? Math.max(0.9, Math.min(1.12, turn.speed)) : voice.deepgramSpeed;
@@ -1064,11 +1305,13 @@ async function main() {
     return merged;
   }
 
-  async function renderSegmentFish(speechText, voice, turn, i, sIdx) {
+  async function renderSegmentFish(rawSeg, voice, turn, i, sIdx) {
+    const speechText = normalizeForSpeech(rawSeg, { mode: isDirectFish && isS3Model ? "s3" : "full" });
+    if (!speechText) return new Float32Array(0);
     const speed = Number.isFinite(turn.speed) ? Math.max(0.9, Math.min(1.12, turn.speed)) : voice.fishSpeed;
     const { samples, hit } = await cachedSpeech({
       root: CACHE_DIR,
-      identity: speechIdentity({ text: speechText, voice: voice.fishId, speed, model: activeFishModel, route: process.env.FISH_AUDIO_API_KEY?.trim() ? "direct" : "proxy" }),
+      identity: speechIdentity({ text: speechText, voice: voice.fishId, speed, model: activeFishModel, route: isDirectFish ? "direct" : "proxy" }),
       synthesize: () => synthFishWithRetry(speechText, voice.fishId, speed),
       decode: (audio) => decodeAudioToFloat32(ffmpegPath, null, `${i}-${sIdx}`, audio, "mp3"),
       warn: log,
@@ -1077,7 +1320,7 @@ async function main() {
     return samples;
   }
 
-  const renderedTurns = await mapWithConcurrency(script.turns, SYNTH_CONCURRENCY, async (turn, i) => {
+  async function renderSingleTurn(turn, i) {
     const speakerKey = turn.speaker;
     const voice = DEFAULT_VOICES[speakerKey];
     const rawSpeechSource = turn.ttsText || turn.text;
@@ -1093,12 +1336,11 @@ async function main() {
         noteFlip = true;
         continue;
       }
-      const speechText = normalizeForSpeech(seg);
-      if (!speechText) continue;
+      if (!seg.trim()) continue;
       const segSamples = await synthesizeWithBackup({
         state: synthState,
-        renderFish: () => renderSegmentFish(speechText, voice, turn, i, sIdx),
-        renderDeepgram: () => renderSegmentDeepgram(speechText, voice, turn, i, sIdx),
+        renderFish: () => renderSegmentFish(seg, voice, turn, i, sIdx),
+        renderDeepgram: () => renderSegmentDeepgram(seg, voice, turn, i, sIdx),
         warn: log,
       });
       if (!segSamples.length) continue;
@@ -1119,7 +1361,115 @@ async function main() {
       writeOffset += chunk.length;
     }
     return trimmed;
+  }
+
+  async function renderDialogueBatch(indices) {
+    const batchTurns = indices.map((idx) => script.turns[idx]);
+    const avgSpeed = Number(((DEFAULT_VOICES.A.fishSpeed + DEFAULT_VOICES.B.fishSpeed) / 2).toFixed(2));
+    const payload = buildMultiSpeakerPayload(batchTurns, DEFAULT_VOICES, {
+      normalizeText: (t) => normalizeForSpeech(t, { mode: isS3Model ? "s3" : "full" }),
+      speed: avgSpeed,
+    });
+    const identity = speechIdentity({
+      provider: "fish",
+      mode: "dialogue",
+      text: payload.text,
+      voice: `${DEFAULT_VOICES.A.fishId}+${DEFAULT_VOICES.B.fishId}`,
+      speed: avgSpeed,
+      model: activeFishModel,
+      route: "direct",
+    });
+    const metaKey = cacheKey({ ...identity, part: "meta" });
+    const audioKey = cacheKey({ ...identity, part: "audio" });
+
+    let audioBuf = null;
+    let segments = null;
+    let audioDuration = 0;
+    let fromCache = false;
+
+    const cachedMetaRaw = await readCache(CACHE_DIR, "speech", metaKey).catch(() => null);
+    const cachedAudio = cachedMetaRaw ? await readCache(CACHE_DIR, "speech", audioKey).catch(() => null) : null;
+    if (cachedMetaRaw && cachedAudio?.length) {
+      try {
+        const meta = JSON.parse(cachedMetaRaw.toString("utf8"));
+        if (Array.isArray(meta?.segments) && meta.segments.length) {
+          audioBuf = cachedAudio;
+          segments = meta.segments;
+          audioDuration = Number(meta.audioDuration) || 0;
+          fromCache = true;
+        }
+      } catch {
+        // Ignore corrupt cache metadata and re-synthesise.
+      }
+    }
+
+    if (!fromCache) {
+      const result = await withRetry(() => synthFishDialogueStream(payload), {
+        attempts: 2,
+        baseMs: 2000,
+        label: "Fish Dialogue TTS",
+      });
+      audioBuf = result.audio;
+      segments = result.segments;
+      audioDuration = result.audioDuration;
+    }
+
+    const decoded = await decodeAudioToFloat32(ffmpegPath, null, `batch-${indices[0]}`, audioBuf, "mp3");
+    const totalSec = decoded.length / SAMPLE_RATE;
+    const slices = alignBatchTurns(batchTurns, segments, totalSec || audioDuration);
+    if (!slices) {
+      const err = new Error(`Alignment confidence too low on dialogue batch starting at turn ${indices[0] + 1}`);
+      err.alignmentMiss = true;
+      throw err;
+    }
+
+    if (!fromCache) {
+      await writeCache(CACHE_DIR, "speech", audioKey, audioBuf).catch(() => {});
+      await writeCache(CACHE_DIR, "speech", metaKey, JSON.stringify({ segments, audioDuration: totalSec })).catch(() => {});
+    }
+    if (fromCache) speechHits += indices.length;
+    else speechMisses += indices.length;
+    synthState.usedProviders.add("fish");
+    dialogueScenesUsed++;
+
+    return slices.map((slice) => {
+      const startSample = Math.max(0, Math.min(decoded.length, Math.round(slice.startSec * SAMPLE_RATE)));
+      const endSample = Math.max(startSample, Math.min(decoded.length, Math.round(slice.endSec * SAMPLE_RATE)));
+      return trimSilence(decoded.subarray(startSample, endSample));
+    });
+  }
+
+  const synthUnits = dialogueModeEnabled
+    ? groupDialogueBatches(script.turns)
+    : script.turns.map((_, idx) => ({ kind: "single", indices: [idx] }));
+  const renderedTurns = new Array(script.turns.length);
+
+  await mapWithConcurrency(synthUnits, SYNTH_CONCURRENCY, async (unit) => {
+    if (unit.kind === "dialogue" && !synthState.dialogueDisabled && !synthState.switchedToDeepgram) {
+      try {
+        const sliced = await renderDialogueBatch(unit.indices);
+        for (let k = 0; k < unit.indices.length; k++) {
+          renderedTurns[unit.indices[k]] = sliced[k];
+        }
+        return;
+      } catch (error) {
+        dialogueScenesFallbacks++;
+        if (error?.unsupportedDialogue) {
+          synthState.dialogueDisabled = true;
+          if (!synthState.dialogueDisabledLogged) {
+            synthState.dialogueDisabledLogged = true;
+            log(`Fish multi-speaker timestamp stream unavailable (${String(error.message).slice(0, 140)}); using per-turn S3 Pro synthesis.`);
+          }
+        } else {
+          log(`Dialogue batch fallback at turn ${unit.indices[0] + 1} (${String(error?.message || error).slice(0, 140)}); rendering turns individually.`);
+        }
+      }
+    }
+    for (const idx of unit.indices) {
+      renderedTurns[idx] = await renderSingleTurn(script.turns[idx], idx);
+    }
   });
+
   const usedFish = synthState.usedProviders.has("fish");
   const usedDeepgram = synthState.usedProviders.has("deepgram");
   const manifestProvider = usedFish && usedDeepgram
@@ -1135,42 +1485,55 @@ async function main() {
     : manifestProvider === "deepgram"
       ? deepgramModelLabel
       : activeFishModel;
-  log(`Voiced ${script.turns.length} turns in ${((Date.now() - synthStarted) / 1000).toFixed(0)}s (${manifestProvider}, ${SYNTH_CONCURRENCY} in flight; speech cache ${speechHits} hits, ${speechMisses} misses)`);
+  const dialogueSummary = dialogueScenesUsed > 0 ? `, ${dialogueScenesUsed} multi-speaker scenes` : "";
+  log(`Voiced ${script.turns.length} turns in ${((Date.now() - synthStarted) / 1000).toFixed(0)}s (${manifestProvider}${dialogueSummary}, ${SYNTH_CONCURRENCY} in flight; speech cache ${speechHits} hits, ${speechMisses} misses)`);
+
+  // Plan stereo timeline with natural micro-pauses and subtle conversational overlaps.
+  let cursorSamples = introLead;
+  let prevTurnStart = introLead;
+  const dialoguePlacements = [];
+  const kitPlacements = [];
 
   for (let i = 0; i < script.turns.length; i++) {
     const turn = script.turns[i];
     const speakerKey = turn.speaker;
     const voice = DEFAULT_VOICES[speakerKey];
     const trimmed = renderedTurns[i];
+    let turnStart = cursorSamples;
 
     if (turn.segment === "subscribe" && script.turns[i - 1]?.segment !== "subscribe") {
-      for (const part of [silence(MIDROLL_BEFORE_S), kit.midroll, silence(MIDROLL_AFTER_S)]) {
-        pcmParts.push(part);
-        cursorSamples += part.length;
-      }
+      const midrollStart = cursorSamples + Math.round(MIDROLL_BEFORE_S * SAMPLE_RATE);
+      kitPlacements.push({ clip: kit.midroll, start: midrollStart });
+      cursorSamples = midrollStart + kit.midroll.length + Math.round(MIDROLL_AFTER_S * SAMPLE_RATE);
+      turnStart = cursorSamples;
     } else if (turn.chapter && turn.chapter !== lastChapter) {
       if (i > 0) {
-        const gap = silence(CHAPTER_GAP_S);
-        pcmParts.push(gap);
-        cursorSamples += gap.length;
+        cursorSamples += Math.round(CHAPTER_GAP_S * SAMPLE_RATE);
       }
+      turnStart = cursorSamples;
       chapters.push({
         title: turn.chapter,
-        startMs: Math.round((cursorSamples / SAMPLE_RATE) * 1000),
+        startMs: Math.round((turnStart / SAMPLE_RATE) * 1000),
       });
       lastChapter = turn.chapter;
     } else if (i > 0) {
-      const gap = silence(Number.isFinite(turn.pauseBeforeMs)
-        ? Math.max(0, Math.min(1500, turn.pauseBeforeMs)) / 1000
-        : TURN_GAP_S);
-      pcmParts.push(gap);
-      cursorSamples += gap.length;
+      const gapMs = computeTurnGapMs(script.turns[i - 1], turn, i);
+      const gapSamples = Math.round((gapMs / 1000) * SAMPLE_RATE);
+      if (gapSamples < 0) {
+        // Overlap onto the tail of the previous turn while keeping at least 250ms separation from its start.
+        const minStart = prevTurnStart + Math.round(0.25 * SAMPLE_RATE);
+        turnStart = Math.max(minStart, cursorSamples + gapSamples);
+      } else {
+        turnStart = cursorSamples + gapSamples;
+      }
     }
 
-    const startMs = Math.round((cursorSamples / SAMPLE_RATE) * 1000);
-    cursorSamples += trimmed.length;
-    const endMs = Math.round((cursorSamples / SAMPLE_RATE) * 1000);
-    pcmParts.push(trimmed);
+    const startMs = Math.round((turnStart / SAMPLE_RATE) * 1000);
+    const turnEnd = turnStart + trimmed.length;
+    const endMs = Math.round((turnEnd / SAMPLE_RATE) * 1000);
+    dialoguePlacements.push({ samples: trimmed, start: turnStart, speakerKey });
+    prevTurnStart = turnStart;
+    cursorSamples = Math.max(cursorSamples, turnEnd);
 
     transcriptTurns.push({
       id: i + 1,
@@ -1188,35 +1551,65 @@ async function main() {
     log(`  Turn ${i + 1}/${script.turns.length} (${voice.name}): ${((endMs - startMs) / 1000).toFixed(1)}s`);
   }
 
-  for (const part of [silence(OUTRO_GAP_S), kit.outro]) {
-    pcmParts.push(part);
-    cursorSamples += part.length;
+  const speechEndSample = cursorSamples;
+  const outroStart = cursorSamples + Math.round(OUTRO_GAP_S * SAMPLE_RATE);
+  kitPlacements.push({ clip: kit.outro, start: outroStart });
+  const totalSamples = Math.max(outroStart + kit.outro.length, kit.intro.length);
+
+  // Build stereo dialogue stem with subtle L/R desk panning, then master vocals independently of the music kit.
+  const rawDialL = new Float32Array(totalSamples);
+  const rawDialR = new Float32Array(totalSamples);
+  for (const { samples, start, speakerKey } of dialoguePlacements) {
+    const { left: gL, right: gR } = panGains(HOST_PAN[speakerKey] ?? 0);
+    const limit = Math.min(samples.length, totalSamples - start);
+    for (let j = 0; j < limit; j++) {
+      rawDialL[start + j] += samples[j] * gL;
+      rawDialR[start + j] += samples[j] * gR;
+    }
   }
-  const mixed = new Float32Array(cursorSamples);
-  let at = 0;
-  for (const part of pcmParts) {
-    mixed.set(part, at);
-    at += part.length;
+  dialoguePlacements.length = 0;
+
+  const { left: mixL, right: mixR } = await masterDialogueStereo(ffmpegPath, rawDialL, rawDialR);
+
+  // Lay an ultra-subtle warm studio room tone under the spoken body so gaps never hit digital zero.
+  const roomLen = Math.max(0, speechEndSample - introLead);
+  if (roomLen > 0) {
+    const room = generateRoomTone(roomLen);
+    for (let j = 0; j < roomLen && introLead + j < totalSamples; j++) {
+      mixL[introLead + j] += room.left[j];
+      mixR[introLead + j] += room.right[j];
+    }
   }
-  // The rest of the intro continues under the opening lines: ducked so the speech stays in
-  // front, ramped down over the duck-in, and faded out over its last seconds.
-  const introTail = kit.intro.subarray(introLead);
+
+  // Mix untouched stereo Who Knows intro (full lead + ducked tail under opening lines), midroll sting, and outro.
+  for (let j = 0; j < introLead && j < totalSamples; j++) {
+    mixL[j] += kit.intro.left[j];
+    mixR[j] += kit.intro.right[j];
+  }
+  const introTailLen = Math.max(0, kit.intro.length - introLead);
   const duckGain = 0.45;
-  const duckRamp = Math.min(Math.round(0.25 * SAMPLE_RATE), introTail.length);
-  const fadeLen = Math.min(Math.round(2.5 * SAMPLE_RATE), introTail.length);
-  for (let j = 0; j < introTail.length && introLead + j < mixed.length; j++) {
+  const duckRamp = Math.min(Math.round(0.25 * SAMPLE_RATE), introTailLen);
+  const fadeLen = Math.min(Math.round(2.5 * SAMPLE_RATE), introTailLen);
+  for (let j = 0; j < introTailLen && introLead + j < totalSamples; j++) {
     const ramp = duckRamp > 0 ? Math.min(1, j / duckRamp) : 1;
     const gain = 1 - (1 - duckGain) * ramp;
-    const fade = fadeLen > 0 ? Math.min(1, (introTail.length - j) / fadeLen) : 1;
-    mixed[introLead + j] += introTail[j] * gain * fade;
+    const fade = fadeLen > 0 ? Math.min(1, (introTailLen - j) / fadeLen) : 1;
+    mixL[introLead + j] += kit.intro.left[introLead + j] * gain * fade;
+    mixR[introLead + j] += kit.intro.right[introLead + j] * gain * fade;
   }
-  pcmParts.length = 0;
+  for (const { clip, start } of kitPlacements) {
+    const limit = Math.min(clip.length, totalSamples - start);
+    for (let j = 0; j < limit; j++) {
+      mixL[start + j] += clip.left[j];
+      mixR[start + j] += clip.right[j];
+    }
+  }
 
   await mkdir(outDir, { recursive: true });
   const mp3Path = path.join(outDir, "episode.mp3");
-  const seconds = cursorSamples / SAMPLE_RATE;
+  const seconds = totalSamples / SAMPLE_RATE;
   const bitrate = [128, 112, 96, 80, 64, 56, 48].find((rate) => (rate * 1000 * seconds) / 8 < 46_000_000) ?? 48;
-  const pcmBuffer = Buffer.from(mixed.buffer, mixed.byteOffset, mixed.byteLength);
+  const pcmBuffer = interleaveStereo(mixL, mixR);
 
   await runFfmpeg(
     ffmpegPath,
@@ -1230,15 +1623,17 @@ async function main() {
       "-ar",
       String(SAMPLE_RATE),
       "-ac",
-      "1",
+      "2",
       "-i",
       "pipe:0",
       "-af",
-      "loudnorm=I=-16:TP=-1.5:LRA=11",
+      "loudnorm=I=-16:TP=-1.5:LRA=9",
       "-codec:a",
       "libmp3lame",
       "-ar",
       String(SAMPLE_RATE),
+      "-ac",
+      "2",
       "-b:a",
       `${bitrate}k`,
       "-compression_level",
@@ -1249,7 +1644,7 @@ async function main() {
   );
 
   const mp3Stat = await stat(mp3Path);
-  const durationSeconds = Number((cursorSamples / SAMPLE_RATE).toFixed(2));
+  const durationSeconds = Number((totalSamples / SAMPLE_RATE).toFixed(2));
 
   const transcriptDoc = {
     slug: script.slug,
@@ -1278,14 +1673,14 @@ async function main() {
     chapters,
     sources: script.sources || [],
     aiDisclosure: `${SHOW_NAME} is AI-hosted and produced by TechWhoKnows.`,
-    audioKit: "who-knows-v1",
+    audioKit: "who-knows-v2-stereo",
   };
 
   await writeFile(path.join(outDir, "transcript.json"), JSON.stringify(transcriptDoc, null, 2), "utf8");
   await writeFile(path.join(outDir, "manifest.json"), JSON.stringify(manifestDoc, null, 2), "utf8");
   await rebuildRssFeed(episodesRoot);
 
-  log(`Done! ${mp3Path} (${(mp3Stat.size / 1024 / 1024).toFixed(2)} MB, ${durationSeconds}s)`);
+  log(`Done! ${mp3Path} (${(mp3Stat.size / 1024 / 1024).toFixed(2)} MB, ${durationSeconds}s, stereo ${SAMPLE_RATE}Hz @ ${bitrate}k)`);
 
   if (args.publish) {
     if (mp3Stat.size > 50_000_000) throw new Error("The rendered MP3 exceeds the publisher's 50 MB safety limit. The local file is ready; review that limit before uploading larger files.");
@@ -1324,4 +1719,29 @@ if (isDirectRun) {
   }));
 }
 
-export { rebuildRssFeed, normalizeForSpeech, stripDeliveryTags, stripRedundantResumePrefix, splitDeepgramChunks, synthDeepgram, resolveProviderPlan, synthesizeWithBackup, trimSilence, encodeWav, makeNoteFlipSfx, parseRetryAfterMs, withRetry, mapWithConcurrency, decodeAudioToFloat32, resolveFfmpeg, runFfmpeg };
+export {
+  rebuildRssFeed,
+  normalizeForSpeech,
+  stripDeliveryTags,
+  stripRedundantResumePrefix,
+  splitDeepgramChunks,
+  synthDeepgram,
+  resolveProviderPlan,
+  synthesizeWithBackup,
+  trimSilence,
+  applyEdgeFades,
+  panGains,
+  generateRoomTone,
+  computeTurnGapMs,
+  interleaveStereo,
+  decodeStereoToFloat32,
+  masterDialogueStereo,
+  encodeWav,
+  makeNoteFlipSfx,
+  parseRetryAfterMs,
+  withRetry,
+  mapWithConcurrency,
+  decodeAudioToFloat32,
+  resolveFfmpeg,
+  runFfmpeg,
+};

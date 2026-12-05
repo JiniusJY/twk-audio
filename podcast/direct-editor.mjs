@@ -5,13 +5,14 @@ import { assertScriptQuality } from './editorial.mjs';
 // Host voices. Humour comes from the story (absurd official wording, callbacks, sharp analogies),
 // never from invented private lives: the show discloses that its hosts are AI.
 export const HOST_STYLE = [
-  'Host A is the lead tech editor: dry, sceptical, quick with a deadpan one-liner, pushes for what the reader should do.',
-  'Host B is the systems and infrastructure analyst: gets visibly excited about failure modes and how things break, explains with concrete analogies.',
-  'They like each other and disagree for real when the evidence allows it. No scripted agreement words ("Exactly", "Precisely", "Agreed", "Absolutely") as a whole reply.',
-  'Aim for one or two genuinely funny moments per chapter: irony in official statements, a callback to an earlier line, a vivid comparison. Never punch down.',
+  'Host A is the lead tech editor: dry, sceptical, sharp, quick with a deadpan one-liner, pushes for what the reader should actually do.',
+  'Host B is the systems and infrastructure analyst: genuinely curious, gets animated about failure modes and how things break, explains with vivid concrete analogies.',
+  'They like each other, riff off each other, and disagree for real when the evidence allows it. No scripted agreement words ("Exactly", "Precisely", "Agreed", "Absolutely") as a whole reply.',
+  'Aim for one or two genuinely funny moments per chapter: irony in official statements, a callback to an earlier line, a crisp comparison. Never punch down.',
   'Never give a host a spouse, children, school, hometown, past job, home gadget or anything they personally did or own. Hypotheticals use "you" or "imagine an ops team", not "I".',
-  'Vary turn openings. Do not start more than two turns per chapter with "Wait", "Hold on" or "Right". Use at most one delivery tag like [chuckles] per chapter.',
-  'Mix turn lengths: some one-line reactions, some 3-4 sentence explanations. Use contractions throughout.',
+  'Vary turn openings and rhythm: mix punchy 2-6 word reactions ("Hold on, really?", "Wait, seriously?") with 2-4 sentence explanations. Do not start more than two turns per chapter with "Wait", "Hold on" or "Right". Use contractions throughout.',
+  'Performance cues for Fish S3 Pro: use 1 to 2 natural sentence-start [bracket] cues per scene (e.g. [chuckles], [dry], [sceptical], [sighs], [leaning in], [amused]) — never mid-sentence — and up to 2 paired scoped tags (<emphasis>key phrase</emphasis>, <soft>aside</soft>, <slow>key number</slow>) per scene for natural podcast delivery.',
+  'Timing: use negative pauseBeforeMs (-140 to -70) on quick interruptions or reactions so hosts naturally talk over the tail of a line, and positive pauseBeforeMs (120 to 450) for thoughtful beats.',
 ].join(' ');
 
 const SYSTEM = {
@@ -122,8 +123,9 @@ function validateAuditSubset(audit, indexedTurns, sources) {
   if (audit.centralClaims.length > 0 && verifiedClaims.length === 0) {
     throw lastBadClaimError;
   }
-  if ([...cited].some((id) => !verifiedClaims.some((c) => c.sourceId === id))) {
-    throw lastBadClaimError || new Error('Cited source missing central claim verification');
+  const missingCited = [...cited].filter((id) => !verifiedClaims.some((c) => c.sourceId === id));
+  if (missingCited.length > 0) {
+    throw lastBadClaimError || new Error(`Cited source missing central claim verification: missing sourceId(s) ${missingCited.join(', ')}. Add at least one verified centralClaims entry with an exact 6-15 word quote from source.upstream[].text for each missing sourceId.`);
   }
 }
 
@@ -155,7 +157,7 @@ async function runSliceReview({ indexedTurns, reviewSources, hosts, writerModels
   return { model: reply.model, data: reply.data };
 }
 
-export async function directReview(input, { config = modelConfig(), call = directJson, batchSize = 24, concurrency = 3 } = {}) {
+export async function directReview(input, { config = modelConfig(), call = directJson, batchSize = 18, concurrency = 3 } = {}) {
   const reviewSources = input.sources.map(({ id, title, url, upstream }) => ({ id, title, url, upstream }));
   const indexedAll = input.turns.map((t, index) => ({ index, ...t }));
 
@@ -302,7 +304,7 @@ export async function directChapter(input, { config = modelConfig(), call = dire
       SYSTEM,
       {
         role: 'user',
-        content: `Write ONLY the NEW turns for half ${part + 1} of chapter ${index + 1} ("${chapter.title}"): ${JSON.stringify(chapter)}. Other chapters: ${JSON.stringify(plan.chapters)}. Host A=${plan.hosts.A.name}, B=${plan.hosts.B.name}. Preserve identities. Answer any pending question as the OTHER host. Never re-emit or paraphrase earlier turns, restart introductions, address your own name or invent personal experience. Speak simply with contractions. No generic AI phrases or manufactured debate. Voice and humour rules: ${HOST_STYLE} Write 6 to 12 alternating turns (strictly at least 4 turns). Allowed citation IDs for this chapter: ${JSON.stringify(chapter.sourceIds)} (use [] for non-factual turns; never cite other IDs). Word target is a ceiling, not a quota, maximum ${Math.round((plan.targetMinutes * 145) / plan.chapters.length / 2 * 1.15)} words. Return {turns:[{speaker:"A" or "B",text,citations:["src-1"],ttsText:optional pronunciation only,pauseBeforeMs:optional integer0to1500}]}. Cite every consequential fact. End first half with a useful question, second half with an answer/bridge.${feedbackNote}${priorBlock}\nSources:${JSON.stringify(chapterSources)}`,
+        content: `Write ONLY the NEW turns for half ${part + 1} of chapter ${index + 1} ("${chapter.title}"): ${JSON.stringify(chapter)}. Other chapters: ${JSON.stringify(plan.chapters)}. Host A=${plan.hosts.A.name}, B=${plan.hosts.B.name}. Preserve identities. Answer any pending question as the OTHER host. Never re-emit or paraphrase earlier turns, restart introductions, address your own name or invent personal experience. Speak simply with contractions. No generic AI phrases or manufactured debate. Voice and humour rules: ${HOST_STYLE} Write 6 to 12 alternating turns (strictly at least 4 turns). Allowed citation IDs for this chapter: ${JSON.stringify(chapter.sourceIds)} (use [] for non-factual turns; never cite other IDs). Word target is a ceiling, not a quota, maximum ${Math.round((plan.targetMinutes * 145) / plan.chapters.length / 2 * 1.15)} words. Return {turns:[{speaker:"A" or "B",text,citations:["src-1"],ttsText:optional pronunciation only,pauseBeforeMs:optional integer -180 to 1500 (negative for quick overlap)}]}. Cite every consequential fact. End first half with a useful question, second half with an answer/bridge.${feedbackNote}${priorBlock}\nSources:${JSON.stringify(chapterSources)}`,
       },
     ],
     { exclude: reservedReviewer(config), temperature: retryFeedback ? 0.5 : 0.3 },
@@ -320,7 +322,7 @@ export async function directChapter(input, { config = modelConfig(), call = dire
     return {
       ...t,
       citations,
-      ...(Number.isFinite(t.pauseBeforeMs) ? { pauseBeforeMs: Math.max(0, Math.min(1500, Math.round(t.pauseBeforeMs))) } : {}),
+      ...(Number.isFinite(t.pauseBeforeMs) ? { pauseBeforeMs: Math.max(-180, Math.min(1500, Math.round(t.pauseBeforeMs))) } : {}),
     };
   });
   assertScriptQuality({ ...plan, turns });

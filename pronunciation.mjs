@@ -361,21 +361,93 @@ function expandUrl(rawUrl) {
   return `${spokenHost} slash ${spokenPath}`;
 }
 
+const S3_PRIORITY_MAP = new Map([
+  // Singapore / APAC / regional terms that general English TTS models often misread
+  ["apac", "A-Pac"],
+  ["asean", "ah-see-an"],
+  ["govtech", "Gov Tech"],
+  ["singtel", "Sing-tel"],
+  ["starhub", "Star-hub"],
+  ["shopee", "Shop-ee"],
+  ["lazada", "La-zah-da"],
+  ["johor", "Jo-hor"],
+  ["batam", "Ba-tam"],
+  ["jurong", "Joo-rong"],
+  ["js-sez", "J S S E Z"],
+  ["techwhoknows", "Tech Who Knows"],
+  // Niche tech names & non-obvious pronunciations even frontier models miss
+  ["kubectl", "kube control"],
+  ["nginx", "engine X"],
+  ["pypi", "Pie P I"],
+  ["sqlite", "sequel-lite"],
+  ["postgresql", "Post-gres Q L"],
+  ["svelte", "svelt"],
+  ["vite", "veet"],
+  ["wasm", "waz-um"],
+  ["ciso", "see-so"],
+  ["cisos", "see-sos"],
+  ["owasp", "oh-wasp"],
+  ["mitre", "my-ter"],
+  ["nsanet", "N S A Net"],
+  ["qwen", "Kwen"],
+  ["ebpf", "e B P F"],
+  ["rocm", "rock-em"],
+  ["gguf", "G G U F"],
+]);
+
+const S3_TOKEN_SPLIT_RE = /(\[[^\]]{1,48}\]|<\/?(?:emphasis|soft|slow|fast|whisper|forceful|stress)>)/gi;
+
+function normalizeS3Token(token) {
+  const mapped = S3_PRIORITY_MAP.get(token.toLowerCase());
+  if (mapped) return mapped;
+  const possessive = token.match(/^([A-Za-z0-9-]+)(['’]s)$/);
+  if (possessive) {
+    const [, base, suffix] = possessive;
+    const baseMapped = S3_PRIORITY_MAP.get(base.toLowerCase());
+    if (baseMapped) return `${baseMapped}${suffix}`;
+  }
+  if (/^[A-Z]{2,}[A-Z][a-z]{2,}$/.test(token)) {
+    return token.replace(/^([A-Z]{2,})([A-Z][a-z]{2,})$/, (_, acr, rest) => `${spaceAcronym(acr)} ${rest}`);
+  }
+  return token;
+}
+
 /**
  * Normalises technical acronyms, fused compounds, versions, CVEs, currencies,
- * units, URLs, and tricky words for natural TTS pronunciation while preserving [Fish tags].
+ * units, URLs, and tricky words for natural TTS pronunciation while preserving
+ * Fish [bracket] delivery tags and S3 Pro paired scoped tags (<emphasis>, <soft>, etc.).
+ *
+ * mode:
+ *   - "full" (default): complete phonetic expansion for Kokoro & Deepgram
+ *   - "s3"            : light pass for Fish Audio S3 Pro, letting S3 Pro's native
+ *                       context-aware normaliser handle numbers/units/acronyms while
+ *                       still fixing Singapore/APAC and niche tech pronunciations.
  */
-export function normalizeForSpeech(rawText) {
-  const parts = String(rawText || "").split(/(\[[^\]]{1,32}\])/g);
+export function normalizeForSpeech(rawText, { mode = "full" } = {}) {
+  const parts = String(rawText || "").split(S3_TOKEN_SPLIT_RE);
   return parts
     .map((part) => {
+      if (!part) return "";
       if (/^\[sfx:[^\]]+\]$/i.test(part)) return "";
       if (part.startsWith("[") && part.endsWith("]")) return part;
+      if (/^<\/?(?:emphasis|soft|slow|fast|whisper|forceful|stress)>$/i.test(part)) return part;
 
       let out = part;
 
       // Strip stray markdown formatting so TTS never speaks asterisks or backticks.
       out = out.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1");
+
+      if (mode === "s3") {
+        // S3 Pro natively normalises numbers, dates, currencies, units, and common acronyms.
+        // Only disambiguate Singapore-dollar shorthand, em/en dashes, and APAC/niche terms.
+        out = out.replace(/\b(?:SG\$|S\$)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*([KMBT])?\b/gi, (_, num, scale) => {
+          const scaleWord = scale ? ` ${SCALE_WORDS[scale.toLowerCase()]}` : "";
+          return `${num}${scaleWord} Singapore dollars`;
+        });
+        out = out.replace(/\s*[—–]\s*/g, ", ");
+        out = out.replace(/\b[A-Za-z][A-Za-z0-9'’-]*\b/g, normalizeS3Token);
+        return out;
+      }
 
       // Emails and URLs / domains
       out = out.replace(/\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[a-z]{2,})\b/gi, (_, user, domain) => {
