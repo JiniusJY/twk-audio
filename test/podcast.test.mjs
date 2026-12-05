@@ -20,6 +20,9 @@ import {
   withRetry,
   mapWithConcurrency,
   draftSceneWithRetry,
+  PINNED_FISH_VOICES,
+  DEFAULT_VOICES,
+  resolvePinnedFishVoice,
 } from "../podcast/generate-podcast.mjs";
 import {
   groupDialogueBatches,
@@ -403,4 +406,14 @@ test("fish-dialogue groups multi-speaker scenes, parses SSE timestamps, and alig
 
   // Unmatched gibberish alignment must safely return null so caller falls back to per-turn TTS.
   assert.equal(alignBatchTurns(turns.slice(0, 2), [{ text: "completely unrelated words", start: 0, end: 2 }], 2), null);
+});
+
+test("Fish voice IDs are hard-pinned to Jade Chen and Alok Nair with zero deviation", () => {
+  assert.equal(PINNED_FISH_VOICES.A, "b545c585f631496c914815291da4e893");
+  assert.equal(PINNED_FISH_VOICES.B, "b9566ee13b074cc9afe09caf9fd47ec7");
+  assert.equal(DEFAULT_VOICES.A.fishId, "b545c585f631496c914815291da4e893");
+  assert.equal(DEFAULT_VOICES.B.fishId, "b9566ee13b074cc9afe09caf9fd47ec7");
+  // Accidental env override without FISH_ALLOW_VOICE_OVERRIDE=1 must be ignored.
+  assert.equal(resolvePinnedFishVoice("A", "933563129e564b19a115bedd57b7406a"), "b545c585f631496c914815291da4e893");
+  assert.equal(resolvePinnedFishVoice("B", "536d3a5e000945adb7038665781a4aca"), "b9566ee13b074cc9afe09caf9fd47ec7");
 });

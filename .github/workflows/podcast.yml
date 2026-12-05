@@ -50,7 +50,7 @@ jobs:
       FISH_VOICE_B: ${{ vars.FISH_VOICE_B }}
       FISH_SPEED_A: ${{ vars.FISH_SPEED_A }}
       FISH_SPEED_B: ${{ vars.FISH_SPEED_B }}
-      FISH_DIALOGUE_MODE: ${{ vars.FISH_DIALOGUE_MODE || 'auto' }}
+      FISH_DIALOGUE_MODE: ${{ vars.FISH_DIALOGUE_MODE || 'off' }}
       TTS_PROVIDER: ${{ vars.TTS_PROVIDER || 'fish' }}
       FISH_AUDIO_MODEL: ${{ vars.FISH_AUDIO_MODEL || 's3-pro-free' }}
       FISH_ALLOW_PAID: ${{ vars.FISH_ALLOW_PAID }}

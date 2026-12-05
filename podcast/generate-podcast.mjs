@@ -197,13 +197,26 @@ const MIDROLL_BEFORE_S = 0.35;
 const MIDROLL_AFTER_S = 0.25;
 const OUTRO_GAP_S = 0.5;
 
+const PINNED_FISH_VOICES = Object.freeze({
+  A: "b545c585f631496c914815291da4e893",
+  B: "b9566ee13b074cc9afe09caf9fd47ec7",
+});
+
+function resolvePinnedFishVoice(speakerKey, envOverride) {
+  const pinned = PINNED_FISH_VOICES[speakerKey];
+  if (process.env.FISH_ALLOW_VOICE_OVERRIDE === "1" && envOverride?.trim()) {
+    return envOverride.trim();
+  }
+  return pinned;
+}
+
 const DEFAULT_VOICES = {
   A: {
     name: "Jade Chen",
     role: "Lead Tech Editor",
     deepgramVoice: process.env.DEEPGRAM_VOICE_A || "aura-2-thalia-en",
     deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_A || 1.03),
-    fishId: process.env.FISH_VOICE_A || "b545c585f631496c914815291da4e893",
+    fishId: resolvePinnedFishVoice("A", process.env.FISH_VOICE_A),
     fishSpeed: Number(process.env.FISH_SPEED_A || 1.02),
   },
   B: {
@@ -211,7 +224,7 @@ const DEFAULT_VOICES = {
     role: "Systems & Infrastructure Analyst",
     deepgramVoice: process.env.DEEPGRAM_VOICE_B || "aura-2-hermes-en",
     deepgramSpeed: Number(process.env.DEEPGRAM_SPEED_B || 1.06),
-    fishId: process.env.FISH_VOICE_B || "b9566ee13b074cc9afe09caf9fd47ec7",
+    fishId: resolvePinnedFishVoice("B", process.env.FISH_VOICE_B),
     fishSpeed: Number(process.env.FISH_SPEED_B || 1.01),
   },
 };
@@ -683,6 +696,10 @@ function synthDeepgramWithRetry(text, voiceModel) {
 async function synthFish(text, referenceId, speed = 1.02) {
   const requestedModel = activeFishModel;
   assertFishModelAllowed(requestedModel, { allowPaid: paidFishAllowed() });
+  if (typeof referenceId !== "string" || !/^[a-f0-9]{16,64}$/i.test(referenceId.trim())) {
+    throw new Error(`Invalid pinned Fish reference_id "${String(referenceId)}" — refusing to fall back to default voice.`);
+  }
+  const pinnedRefId = referenceId.trim();
   const apiKey = process.env.FISH_AUDIO_API_KEY?.trim();
   if (apiKey) {
     const res = await fetch("https://api.fish.audio/v1/tts", {
@@ -694,7 +711,7 @@ async function synthFish(text, referenceId, speed = 1.02) {
       },
       body: JSON.stringify({
         text,
-        reference_id: referenceId,
+        reference_id: pinnedRefId,
         format: "mp3",
         sample_rate: SAMPLE_RATE,
         mp3_bitrate: 128,
@@ -1260,12 +1277,16 @@ async function main() {
   let dialogueScenesFallbacks = 0;
   const isDirectFish = Boolean(process.env.FISH_AUDIO_API_KEY?.trim());
   const isS3Model = /^s3-/i.test(activeFishModel);
+  // Multi-speaker stream/with-timestamp on s3-pro-free can drift speaker 1 timbre away from
+  // the pinned reference_id. Default to strict per-turn single-speaker POST /v1/tts with
+  // pinned string reference_ids (zero voice deviation) and overlap timing in the stereo mix.
   const dialogueModeEnabled = (
     providerPlan.primary === "fish"
     && isDirectFish
-    && String(process.env.FISH_DIALOGUE_MODE || "auto").toLowerCase() !== "off"
+    && String(process.env.FISH_DIALOGUE_MODE || "off").toLowerCase() === "on"
     && /^(?:s3-|s2|drama-)/i.test(activeFishModel)
   );
+  log(`Pinned Fish voices: A=${DEFAULT_VOICES.A.fishId} (${DEFAULT_VOICES.A.name}), B=${DEFAULT_VOICES.B.fishId} (${DEFAULT_VOICES.B.name}) | mode=${dialogueModeEnabled ? "dialogue" : "per-turn-pinned"}`);
   const synthState = {
     primary: providerPlan.primary,
     deepgramBackup: providerPlan.deepgramBackup,
@@ -1802,6 +1823,9 @@ export {
   withRetry,
   mapWithConcurrency,
   decodeAudioToFloat32,
+  PINNED_FISH_VOICES,
+  DEFAULT_VOICES,
+  resolvePinnedFishVoice,
   resolveFfmpeg,
   runFfmpeg,
 };
