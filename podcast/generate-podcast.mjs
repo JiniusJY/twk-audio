@@ -22,7 +22,7 @@ import { parseArgs } from "node:util";
 import { cacheKey, readCache, writeCache, pruneCache } from "./cache.mjs";
 import { cachedSpeech, speechIdentity } from "./speech-cache.mjs";
 import { modelConfig } from "./direct-model.mjs";
-import { directPlan, directChapter, directReview, directRepairTurns, extractIssueTurnTargets } from "./direct-editor.mjs";
+import { directPlan, directChapter, directReview, directRepairTurns, extractIssueTurnTargets, trimExcessVerbalTics } from "./direct-editor.mjs";
 import { FREE_FISH_MODEL, isFreeFishModel, assertFishModelAllowed, freeFishFallbackAvailable, paidFishAllowed } from "./fish-cost-guard.mjs";
 import { publishPodcastFiles } from "./publish.mjs";
 import { EDITORIAL_VERSION, assertScriptQuality, continuityContext, scriptIdentity } from "./editorial.mjs";
@@ -972,8 +972,10 @@ export async function draftSceneWithRetry({
       const request = failures.length ? { ...chapterRequest, retryFeedback: failures.join("; ") } : chapterRequest;
       try {
         const candidate = await draftFn(request);
-        assertScriptQuality({ ...episode, turns: [...completedTurns, ...candidate.turns] });
-        return candidate;
+        const combined = trimExcessVerbalTics([...completedTurns, ...candidate.turns], 3);
+        const polishedCandidate = { ...candidate, turns: combined.slice(completedTurns.length) };
+        assertScriptQuality({ ...episode, turns: combined });
+        return polishedCandidate;
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         if (!failures.includes(msg)) {
