@@ -79,3 +79,60 @@ test('directChapter includes retryFeedback and throws descriptive Invalid dialog
  const twoTurns=[...turns.slice(0,3),{speaker:'B',text:'Point from second source.',citations:['src-2']}];
  assert.throws(()=>validateAudit({issues:[],centralClaims:claims,turns:twoTurns.map((_,index)=>({index,supported:true,sourceIds:['src-1'],reason:'ok'}))},twoTurns,twoSources),/missing sourceId\(s\) src-2/);
 });
+
+test('directReview converts persistent central-claim failures into repairable auditFailure and scopes slice sources',async()=>{
+ const twoSources=[
+  ...sources,
+  {id:'src-2',title:'French blog',url:'https://site/s2',originalUrls:['https://blog.fr/post'],upstream:[{url:'https://blog.fr/post',text:'Un article en francais sur les puces et la bourse. '.repeat(6)}]},
+ ];
+ const mixedTurns=[
+  {speaker:'A',text:'First point from primary source.',citations:['src-1']},
+  {speaker:'B',text:'Second point from French blog.',citations:['src-2']},
+ ];
+ let calls=0;
+ let seenSrc1Len=0;
+ let seenSrc2Len=0;
+ await directReview(
+  {sources:twoSources,turns:[mixedTurns[0]],writerModels:['writer']},
+  {
+   config,
+   call:async(_c,msgs)=>{
+    const payload=JSON.parse(msgs[1].content.split('\n').pop());
+    seenSrc1Len=payload.sources.find((s)=>s.id==='src-1').upstream[0].text.length;
+    seenSrc2Len=payload.sources.find((s)=>s.id==='src-2').upstream[0].text.length;
+    return {model:'reviewer',data:{issues:[],centralClaims:claims,turns:[{index:0,supported:true,sourceIds:['src-1'],reason:'ok'}]}};
+   },
+  },
+ );
+ assert.equal(seenSrc1Len,text.length);
+ assert.ok(seenSrc2Len<=1500);
+
+ let rejectedErr=null;
+ try{
+  await directReview(
+   {sources:twoSources,turns:mixedTurns,writerModels:['writer']},
+   {
+    config,
+    call:async()=>{
+     calls++;
+     return {
+      model:'reviewer',
+      data:{
+       issues:[],
+       centralClaims:[
+        ...claims,
+        {claim:'Translated claim',sourceId:'src-2',url:'https://blog.fr/post',quote:'An English translation that does not exist in French upstream text',kind:'original-reporting',verified:true},
+       ],
+       turns:mixedTurns.map((_,index)=>({index,supported:true,sourceIds:[index===0?'src-1':'src-2'],reason:'ok'})),
+      },
+     };
+    },
+   },
+  );
+ }catch(err){
+  rejectedErr=err;
+ }
+ assert.equal(calls,3);
+ assert.ok(rejectedErr?.auditFailure);
+ assert.deepEqual(rejectedErr.auditFailure.unsupportedTurns.map((t)=>t.index),[1]);
+});

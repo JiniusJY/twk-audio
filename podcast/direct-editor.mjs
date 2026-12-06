@@ -46,7 +46,7 @@ const normUrl = (u) => {
   }
 };
 
-const toAlnum = (s) => normQuote(s).replace(/[^a-z0-9]+/g, ' ').trim();
+const toAlnum = (s) => normQuote(s).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 export function quoteMatchesText(quote, upstreamText) {
   const qAlnum = toAlnum(quote);
@@ -106,9 +106,12 @@ function validateAuditSubset(audit, indexedTurns, sources) {
   if (badSources) throw new Error(`Incomplete or unsupported turn audit: turn ${badSources.index} has invalid sourceIds`);
   const cited = new Set(indexedTurns.flatMap((t) => t.citations || []));
   if (!Array.isArray(audit.centralClaims) || (cited.size > 0 && !audit.centralClaims.length)) {
-    throw new Error('Central claim review missing');
+    const err = new Error('Central claim review missing');
+    if (cited.size > 0) err.failedSourceIds = [...cited];
+    throw err;
   }
   const verifiedClaims = [];
+  const badClaimSourceIds = new Set();
   let lastBadClaimError = null;
   for (const claim of audit.centralClaims) {
     const nq = normQuote(claim.quote);
@@ -118,17 +121,22 @@ function validateAuditSubset(audit, indexedTurns, sources) {
     const anyUrlMatched = !urlMatched && source?.upstream?.some((e) => quoteMatchesText(claim.quote, e.text));
     const matched = Boolean(urlMatched || anyUrlMatched);
     if (claim.verified !== true || typeof claim.kind !== 'string' || !claim.kind.trim() || typeof claim.quote !== 'string' || nq.length < 20 || !matched) {
-      lastBadClaimError = new Error(`Unverified or fabricated central claim evidence (copy quote verbatim from source.upstream[].text without translating or paraphrasing): sourceId=${claim.sourceId}, kind=${claim.kind}, url=${claim.url}, quoteLen=${nq.length}`);
+      if (claim?.sourceId) badClaimSourceIds.add(claim.sourceId);
+      const gotPreview = typeof claim?.quote === 'string' ? `, got="${claim.quote.slice(0, 60)}"` : '';
+      lastBadClaimError = new Error(`Unverified or fabricated central claim evidence (copy quote verbatim from source.upstream[].text in its original language without translating or paraphrasing): sourceId=${claim.sourceId}, kind=${claim.kind}, url=${claim.url}, quoteLen=${nq.length}${gotPreview}`);
     } else {
       verifiedClaims.push(claim);
     }
   }
   if (audit.centralClaims.length > 0 && verifiedClaims.length === 0) {
+    lastBadClaimError.failedSourceIds = badClaimSourceIds.size ? [...badClaimSourceIds] : [...cited];
     throw lastBadClaimError;
   }
   const missingCited = [...cited].filter((id) => !verifiedClaims.some((c) => c.sourceId === id));
   if (missingCited.length > 0) {
-    throw lastBadClaimError || new Error(`Cited source missing central claim verification: missing sourceId(s) ${missingCited.join(', ')}. Add at least one verified centralClaims entry with an exact 6-15 word quote from source.upstream[].text for each missing sourceId.`);
+    const err = lastBadClaimError || new Error(`Cited source missing central claim verification: missing sourceId(s) ${missingCited.join(', ')}. Add at least one verified centralClaims entry with an exact 6-15 word quote from source.upstream[].text for each missing sourceId.`);
+    err.failedSourceIds = missingCited;
+    throw err;
   }
 }
 
@@ -142,15 +150,23 @@ async function runSliceReview({ indexedTurns, reviewSources, hosts, writerModels
   const indices = indexedTurns.map((t) => t.index);
   const firstIdx = indices[0];
   const lastIdx = indices[indices.length - 1];
+  const sliceCited = new Set(indexedTurns.flatMap((t) => t.citations || []));
+  const scopedSources = sliceCited.size
+    ? reviewSources.map((s) =>
+        sliceCited.has(s.id)
+          ? s
+          : { ...s, upstream: (s.upstream || []).slice(0, 1).map((u) => ({ ...u, text: String(u.text || '').slice(0, 1500) })) },
+      )
+    : reviewSources;
   const feedbackNote = retryFeedback ? `\nPrevious audit attempt failed (${retryFeedback}). Fix this exact issue.` : '';
-  const payload = { hosts, sources: reviewSources, turns: indexedTurns };
+  const payload = { hosts, sources: scopedSources, turns: indexedTurns };
   const reply = await call(
     config,
     [
       SYSTEM,
       {
         role: 'user',
-        content: `Independently audit turns ${firstIdx} to ${lastIdx} (${indexedTurns.length} turns) against upstream evidence. TWK summaries are not proof. Reject repeated ideas, confused speaker/addressee, AI stock prose, hosts claiming private lives or personal experience (spouse, family, school, own devices), unsupported claims, source contradictions, and unearned certainty. Conversational questions, reactions, transitions and recaps of already-cited points are supported:true with sourceIds:[]. Flag supported:false only for genuinely unsupported or inaccurate factual claims. Allowed sourceIds: ${JSON.stringify(reviewSources.map((s) => s.id))} (never use any other ID). Every central factual claim needs a short exact consecutive quote (6-15 words, 25-120 chars, no ellipses "...") copied directly from source.upstream[].text with the exact matching sourceId and upstream url. Aggregator links or irrelevant excerpts are insufficient. No unsupported claim may pass. Include EVERY index ${JSON.stringify(indices)} in "turns". For segment:"subscribe" turns, use supported:true, sourceIds:[], reason:"Fixed show subscribe break". Return {issues:[],centralClaims:[{claim,sourceId,url,quote,kind:"primary" or "original-reporting",verified:true}],turns:[{index:${firstIdx},supported:true,sourceIds:[],reason:"specific support or why clearly non-factual"}]}.${feedbackNote}\n${JSON.stringify(payload)}`,
+        content: `Independently audit turns ${firstIdx} to ${lastIdx} (${indexedTurns.length} turns) against upstream evidence. TWK summaries are not proof. Reject repeated ideas, confused speaker/addressee, AI stock prose, hosts claiming private lives or personal experience (spouse, family, school, own devices), unsupported claims, source contradictions, and unearned certainty. Conversational questions, reactions, transitions and recaps of already-cited points are supported:true with sourceIds:[]. Flag supported:false only for genuinely unsupported or inaccurate factual claims. Allowed sourceIds: ${JSON.stringify(reviewSources.map((s) => s.id))} (never use any other ID). Every central factual claim needs a short exact consecutive quote (6-15 words, 25-120 chars, no ellipses "...") copied verbatim from source.upstream[].text in its exact original language and characters (never translate non-English text, never paraphrase) with the exact matching sourceId and upstream url. Aggregator links or irrelevant excerpts are insufficient. No unsupported claim may pass. Include EVERY index ${JSON.stringify(indices)} in "turns". For segment:"subscribe" turns, use supported:true, sourceIds:[], reason:"Fixed show subscribe break". Return {issues:[],centralClaims:[{claim,sourceId,url,quote,kind:"primary" or "original-reporting",verified:true}],turns:[{index:${firstIdx},supported:true,sourceIds:[],reason:"specific support or why clearly non-factual"}]}.${feedbackNote}\n${JSON.stringify(payload)}`,
       },
     ],
     { exclude: writerModels, temperature: retryFeedback ? 0.35 : 0.2 },
@@ -163,19 +179,6 @@ async function runSliceReview({ indexedTurns, reviewSources, hosts, writerModels
 export async function directReview(input, { config = modelConfig(), call = directJson, batchSize = 18, concurrency = 3 } = {}) {
   const reviewSources = input.sources.map(({ id, title, url, upstream }) => ({ id, title, url, upstream }));
   const indexedAll = input.turns.map((t, index) => ({ index, ...t }));
-
-  if (indexedAll.length <= batchSize) {
-    const res = await runSliceReview({
-      indexedTurns: indexedAll,
-      reviewSources,
-      hosts: input.hosts,
-      writerModels: input.writerModels,
-      config,
-      call,
-    });
-    validateAudit(res.data, input.turns, input.sources);
-    return { ok: true, reviewerModel: res.model, reviewedTurns: input.turns.length, review: res.data };
-  }
 
   const slices = [];
   for (let start = 0; start < indexedAll.length; start += batchSize) {
@@ -212,7 +215,25 @@ export async function directReview(input, { config = modelConfig(), call = direc
             break;
           }
           const msg = err?.message || String(err);
-          if (!/Invalid model JSON|Incomplete or unsupported|Unverified or fabricated|Central claim|Cited source|TimeoutError/i.test(msg) || attempt === 3) {
+          const retryable = /Invalid model JSON|Incomplete or unsupported|Unverified or fabricated|Central claim|Cited source|TimeoutError/i.test(msg);
+          if (attempt === 3 && err?.failedSourceIds?.length) {
+            const failedSet = new Set(err.failedSourceIds);
+            const matchingTurns = slice.filter((t) => t.segment !== 'subscribe' && (t.citations || []).some((id) => failedSet.has(id)));
+            const targetTurns = matchingTurns.length ? matchingTurns : slice.filter((t) => t.segment !== 'subscribe' && (t.citations || []).length > 0);
+            if (targetTurns.length) {
+              err.auditFailure = {
+                issues: [msg],
+                unsupportedTurns: targetTurns.map((t) => ({
+                  index: t.index,
+                  reason: `Central claim evidence for ${(t.citations || []).filter((id) => failedSet.has(id)).join(', ') || 'cited source'} could not be verified verbatim against upstream text; rewrite using verifiable facts from other primary sources or drop the unverified detail.`,
+                })),
+              };
+              sliceErrors.push(err);
+              lastErr = null;
+              break;
+            }
+          }
+          if (!retryable || attempt === 3) {
             throw err;
           }
           feedback = msg;
@@ -480,12 +501,18 @@ export async function directRepairTurns({ script, sources, flaggedTurns = [], is
     if (r.ttsText != null && (typeof r.ttsText !== 'string' || r.ttsText.length > 1800)) {
       throw new Error(`Invalid turn repair: turn ${r.index} has invalid ttsText`);
     }
+    const cleanRepaired = (s) => String(s || '').replace(/\s*\[\s*src-\d+(?:\s*,\s*src-\d+)*\s*\]/gi, '').replace(/\s+([.,!?;:])/g, '$1').replace(/\s+/g, ' ').trim();
+    const cleanedText = cleanRepaired(r.text);
+    const cleanedTts = typeof r.ttsText === 'string' ? cleanRepaired(r.ttsText) : r.ttsText;
+    if (!cleanedText) {
+      throw new Error(`Invalid turn repair: turn ${r.index} has invalid text`);
+    }
     const updated = {
       speaker: r.speaker,
-      text: r.text.trim(),
+      text: cleanedText,
       citations: r.citations,
       ...(orig.chapter ? { chapter: orig.chapter } : {}),
-      ...(r.ttsText != null ? { ttsText: r.ttsText } : {}),
+      ...(cleanedTts != null ? { ttsText: cleanedTts } : {}),
       ...(Number.isInteger(r.pauseBeforeMs) ? { pauseBeforeMs: r.pauseBeforeMs } : {}),
     };
     nextTurns[r.index] = updated;
