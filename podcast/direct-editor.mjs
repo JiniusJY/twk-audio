@@ -23,6 +23,8 @@ const SYSTEM = {
 
 export const normQuote = (s) =>
   String(s || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
     .replace(/[\u2013\u2014]/g, '-')
@@ -116,7 +118,7 @@ function validateAuditSubset(audit, indexedTurns, sources) {
     const anyUrlMatched = !urlMatched && source?.upstream?.some((e) => quoteMatchesText(claim.quote, e.text));
     const matched = Boolean(urlMatched || anyUrlMatched);
     if (claim.verified !== true || typeof claim.kind !== 'string' || !claim.kind.trim() || typeof claim.quote !== 'string' || nq.length < 20 || !matched) {
-      lastBadClaimError = new Error(`Unverified or fabricated central claim evidence: sourceId=${claim.sourceId}, kind=${claim.kind}, url=${claim.url}, quoteLen=${nq.length}`);
+      lastBadClaimError = new Error(`Unverified or fabricated central claim evidence (copy quote verbatim from source.upstream[].text without translating or paraphrasing): sourceId=${claim.sourceId}, kind=${claim.kind}, url=${claim.url}, quoteLen=${nq.length}`);
     } else {
       verifiedClaims.push(claim);
     }
