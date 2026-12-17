@@ -143,7 +143,7 @@ async function withRetry(fn, { attempts = 3, baseMs = 2000, label = "request", r
       return await fn();
     } catch (error) {
       last = error;
-      const retryable = !error.auditFailure && !error.guard && ((!error.status || error.status === 429 || error.status >= 500) || (checkRetry && checkRetry(error)));
+      const retryable = !error.auditFailure && !error.guard && !error.sourceBlocked && ((!error.status || error.status === 429 || error.status >= 500) || (checkRetry && checkRetry(error)));
       if (!retryable || attempt === attempts) throw error;
       let wait = baseMs * 2 ** (attempt - 1);
       if (typeof error.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) {
@@ -996,6 +996,79 @@ export async function draftSceneWithRetry({
   );
 }
 
+async function resolveEpisodePlan({
+  baseUrl,
+  secret,
+  direct,
+  minutes,
+  story = "",
+  writer = "",
+  sources = [],
+  fresh = false,
+  maxCandidates = 5,
+  fetchDraftFn = fetchDraft,
+  planFn = directPlan,
+  readCacheFn = (ns, key) => readCache(CACHE_DIR, ns, key),
+  writeCacheFn = (ns, key, val) => writeCache(CACHE_DIR, ns, key, val),
+  logFn = log,
+}) {
+  const excludedSlugs = [];
+  const attempts = story ? 1 : maxCandidates;
+  for (let i = 0; i < attempts; i++) {
+    const params = new URLSearchParams({ format: direct ? "source-export" : "plan", minutes: String(minutes) });
+    if (story) params.set("story", story);
+    if (writer) params.set("writer", writer);
+    for (const source of sources) params.append("source", source);
+    for (const ex of excludedSlugs) params.append("exclude", ex);
+    const exported = await fetchDraftFn(baseUrl, secret, `?${params}`, undefined, { attempts: 4 });
+    if (!exported.pending || !direct) {
+      return { data: exported, params };
+    }
+    const planKey = cacheKey({
+      schema: EDITORIAL_VERSION,
+      planSchema: PLAN_SCHEMA,
+      minutes: Number(minutes),
+      writer: writer || null,
+      slug: exported.snapshot.slug,
+      episodeNumber: exported.snapshot.episodeNumber,
+      hosts: exported.snapshot.hosts,
+      sources: exported.snapshot.sources,
+      subscribeTurns: exported.snapshot.subscribeTurns,
+    });
+    const cachedPlan = fresh
+      ? null
+      : await readCacheFn("plans", planKey)
+          .then((raw) => (raw ? JSON.parse(raw.toString("utf8")) : null))
+          .catch(() => null);
+    if (cachedPlan?.plan?.chapters?.length >= 2 && cachedPlan?.plan?.sources?.length) {
+      logFn(`Reused cached outline (${cachedPlan.model}).`);
+      return { data: cachedPlan, params };
+    }
+    try {
+      const data = await withRetry(() => planFn(exported.snapshot, Number(minutes)), {
+        label: "Episode outline",
+        attempts: 3,
+        baseMs: 2000,
+        shouldRetry: (err) => /Invalid evidence outline|Invalid model JSON|TimeoutError|aborted due to timeout/i.test(String(err?.message || err)),
+      });
+      await writeCacheFn("plans", planKey, JSON.stringify(data)).catch((error) => {
+        logFn(`Plan cache write skipped: ${error.code || error.message}`);
+      });
+      return { data, params };
+    } catch (error) {
+      const isSourceBlocked = Boolean(error?.sourceBlocked) || /Original source verification blocked/i.test(String(error?.message || ""));
+      const candidateSlug = exported.snapshot?.storySlug || String(exported.snapshot?.slug || "").replace(/^ep-/, "");
+      if (!story && isSourceBlocked && candidateSlug && !excludedSlugs.includes(candidateSlug) && i + 1 < attempts) {
+        excludedSlugs.push(candidateSlug);
+        logFn(`Skipping ${candidateSlug} (${error.message}); trying next eligible story (${i + 1}/${attempts - 1})...`);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error(`Original source verification blocked for all candidate stories (${excludedSlugs.join(", ")})`);
+}
+
 async function writeEpisode(episodesRoot) {
   const baseUrl = (process.env.TWK_AUTOMATION_URL || "").replace(/\/$/, "");
   const secret = process.env.AUTOMATION_INGEST_SECRET || "";
@@ -1006,44 +1079,16 @@ async function writeEpisode(episodesRoot) {
   if (direct) {
     resolveProviderPlan(args.provider);
   }
-  const params = new URLSearchParams({ format: direct ? "source-export" : "plan", minutes: args.minutes });
-  if (args.story) params.set("story", args.story);
-  if (args.writer) params.set("writer", args.writer);
-  for (const source of args.source ?? []) params.append("source", source);
-  const exported = await fetchDraft(baseUrl, secret, `?${params}`, undefined, { attempts: 4 });
-  let data = exported;
-  if (direct && exported.pending) {
-    const planKey = cacheKey({
-      schema: EDITORIAL_VERSION,
-      planSchema: PLAN_SCHEMA,
-      minutes: Number(args.minutes),
-      writer: args.writer || null,
-      slug: exported.snapshot.slug,
-      episodeNumber: exported.snapshot.episodeNumber,
-      hosts: exported.snapshot.hosts,
-      sources: exported.snapshot.sources,
-      subscribeTurns: exported.snapshot.subscribeTurns,
-    });
-    const cachedPlan = args.fresh
-      ? null
-      : await readCache(CACHE_DIR, "plans", planKey)
-          .then((raw) => (raw ? JSON.parse(raw.toString("utf8")) : null))
-          .catch(() => null);
-    if (cachedPlan?.plan?.chapters?.length >= 2 && cachedPlan?.plan?.sources?.length) {
-      data = cachedPlan;
-      log(`Reused cached outline (${cachedPlan.model}).`);
-    } else {
-      data = await withRetry(() => directPlan(exported.snapshot, Number(args.minutes)), {
-        label: "Episode outline",
-        attempts: 3,
-        baseMs: 2000,
-        shouldRetry: (err) => /Invalid evidence outline|Invalid model JSON|TimeoutError|aborted due to timeout/i.test(String(err?.message || err)),
-      });
-      await writeCache(CACHE_DIR, "plans", planKey, JSON.stringify(data)).catch((error) => {
-        log(`Plan cache write skipped: ${error.code || error.message}`);
-      });
-    }
-  }
+  const { data, params } = await resolveEpisodePlan({
+    baseUrl,
+    secret,
+    direct,
+    minutes: args.minutes,
+    story: args.story || "",
+    writer: args.writer || "",
+    sources: args.source ?? [],
+    fresh: Boolean(args.fresh),
+  });
   if (!data.pending) {
     log(`No episode queued (${data.reason || "none"}).`);
     return null;
@@ -1830,4 +1875,5 @@ export {
   resolvePinnedFishVoice,
   resolveFfmpeg,
   runFfmpeg,
+  resolveEpisodePlan,
 };

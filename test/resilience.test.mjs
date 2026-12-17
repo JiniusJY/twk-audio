@@ -6,7 +6,7 @@ import path from 'node:path';
 import { decodeHtmlEntities, extractReadableText, collectEvidence } from '../podcast/source-evidence.mjs';
 import { parseModelJson, directJson } from '../podcast/direct-model.mjs';
 import { directReview, directPlan, directChapter, directRepairTurns, validateAudit, normQuote, quoteMatchesText } from '../podcast/direct-editor.mjs';
-import { withRetry, decodeAudioToFloat32, resolveFfmpeg, runFfmpeg } from '../podcast/generate-podcast.mjs';
+import { withRetry, decodeAudioToFloat32, resolveFfmpeg, runFfmpeg, resolveEpisodePlan } from '../podcast/generate-podcast.mjs';
 import { cacheKey, readCache, writeCache } from '../podcast/cache.mjs';
 
 test('source-evidence decodes HTML entities and strips nav/footer boilerplate', async () => {
@@ -573,4 +573,133 @@ test('collectEvidence uses Tavily extract and search fallback when direct fetch 
   assert.equal(searched[0].upstream.length, 1);
   assert.equal(searched[0].upstream[0].url, 'https://mirror.test/protein-study');
   assert.match(searched[0].upstream[0].text, /confirmed binding/);
+
+  // Search snippet (~160 chars) is accepted when raw_content is unavailable.
+  const snippetSearched = await collectEvidence(
+    blockedSources,
+    async () => { throw new Error('HTTP 403'); },
+    {
+      tavilyKey: 'tvly-test',
+      fetchImpl: async (url) => {
+        if (url === 'https://api.tavily.com/extract') return Response.json({ results: [] });
+        return Response.json({
+          results: [{
+            url: 'https://mirror.test/short-snippet',
+            content: 'Researchers published benchmark results showing 42 percent lower latency across three production clusters in Singapore and Tokyo this quarter.',
+          }],
+        });
+      },
+    },
+  );
+  assert.equal(snippetSearched[0].upstream.length, 1);
+  assert.match(snippetSearched[0].upstream[0].text, /42 percent lower latency/);
+});
+
+test('resolveEpisodePlan skips blocked src-1 stories in auto mode and does not retry sourceBlocked', async () => {
+  let retryCalls = 0;
+  await assert.rejects(
+    () => withRetry(async () => {
+      retryCalls++;
+      const err = new Error('Original source verification blocked for src-1');
+      err.sourceBlocked = true;
+      throw err;
+    }, { attempts: 3, baseMs: 1, sleepFn: async () => {} }),
+    /Original source verification blocked/,
+  );
+  assert.equal(retryCalls, 1);
+
+  const queries = [];
+  const res = await resolveEpisodePlan({
+    baseUrl: 'https://techwhoknows.test',
+    secret: 'sec',
+    direct: true,
+    minutes: 30,
+    readCacheFn: async () => null,
+    writeCacheFn: async () => {},
+    logFn: () => {},
+    fetchDraftFn: async (_base, _sec, query) => {
+      queries.push(query);
+      const q = new URLSearchParams(query);
+      const excluded = q.getAll('exclude');
+      if (!excluded.includes('blocked-story')) {
+        return {
+          pending: 1,
+          snapshot: {
+            slug: 'ep-blocked-story',
+            storySlug: 'blocked-story',
+            episodeNumber: 10,
+            hosts: { A: { name: 'Jade' }, B: { name: 'Alok' } },
+            sources: [{ id: 'src-1', title: 'Blocked', url: 'https://twk/blocked', originalUrls: ['https://blocked.test'] }],
+            subscribeTurns: [],
+          },
+        };
+      }
+      return {
+        pending: 1,
+        snapshot: {
+          slug: 'ep-good-story',
+          storySlug: 'good-story',
+          episodeNumber: 10,
+          hosts: { A: { name: 'Jade' }, B: { name: 'Alok' } },
+          sources: [{ id: 'src-1', title: 'Good', url: 'https://twk/good', originalUrls: ['https://good.test'] }],
+          subscribeTurns: [],
+        },
+      };
+    },
+    planFn: async (snapshot) => {
+      if (snapshot.storySlug === 'blocked-story') {
+        const err = new Error('Original source verification blocked for src-1');
+        err.sourceBlocked = true;
+        throw err;
+      }
+      return {
+        pending: true,
+        model: 'writer',
+        plan: {
+          ...snapshot,
+          title: 'Good Episode',
+          description: 'Desc',
+          targetMinutes: 15,
+          chapters: [
+            { title: 'One', brief: 'A', sourceIds: ['src-1'] },
+            { title: 'Two', brief: 'B', sourceIds: ['src-1'] },
+          ],
+        },
+      };
+    },
+  });
+  assert.equal(queries.length, 2);
+  assert.match(queries[1], /exclude=blocked-story/);
+  assert.equal(res.data.plan.slug, 'ep-good-story');
+
+  // Explicit --story mode must not skip the requested story.
+  await assert.rejects(
+    () => resolveEpisodePlan({
+      baseUrl: 'https://techwhoknows.test',
+      secret: 'sec',
+      direct: true,
+      minutes: 30,
+      story: 'blocked-story',
+      readCacheFn: async () => null,
+      writeCacheFn: async () => {},
+      logFn: () => {},
+      fetchDraftFn: async () => ({
+        pending: 1,
+        snapshot: {
+          slug: 'ep-blocked-story',
+          storySlug: 'blocked-story',
+          episodeNumber: 10,
+          hosts: { A: { name: 'Jade' }, B: { name: 'Alok' } },
+          sources: [{ id: 'src-1', title: 'Blocked', url: 'https://twk/blocked', originalUrls: ['https://blocked.test'] }],
+          subscribeTurns: [],
+        },
+      }),
+      planFn: async () => {
+        const err = new Error('Original source verification blocked for src-1');
+        err.sourceBlocked = true;
+        throw err;
+      },
+    }),
+    /Original source verification blocked for src-1/,
+  );
 });

@@ -76,7 +76,11 @@ export function readPublicPage(raw, hops = 0) {
             if (err || !publicIPv4(address)) return done(new Error('Private source address blocked'));
             done(null, address, family);
           }),
-        headers: { 'user-agent': 'TechWhoKnows-Podcast/1.0', accept: 'text/html,text/plain' },
+        headers: {
+          'user-agent': 'TechWhoKnows-Podcast/1.0 (+https://techwhoknows.com)',
+          accept: 'text/html,application/xhtml+xml,text/plain;q=0.9',
+          'accept-language': 'en-US,en;q=0.9',
+        },
       },
       (res) => {
         if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
@@ -84,9 +88,14 @@ export function readPublicPage(raw, hops = 0) {
           if (!res.headers.location) return reject(new Error('Redirect missing'));
           return resolve(readPublicPage(new URL(res.headers.location, url).href, hops + 1));
         }
-        if (res.statusCode !== 200 || !/text\/(html|plain)/.test(res.headers['content-type'] || '')) {
+        const contentType = res.headers['content-type'] || '';
+        if (res.statusCode !== 200) {
           res.resume();
-          return reject(new Error('Source unavailable'));
+          return reject(new Error(`Source unavailable (HTTP ${res.statusCode})`));
+        }
+        if (!/(?:text\/(?:html|plain)|application\/xhtml\+xml)/i.test(contentType)) {
+          res.resume();
+          return reject(new Error(`Unsupported content-type (${contentType.split(';')[0].trim() || 'unknown'})`));
         }
         let bytes = 0;
         let settled = false;
@@ -110,31 +119,43 @@ export function readPublicPage(raw, hops = 0) {
         res.on('end', () => finish(resolve, Buffer.concat(chunks).toString('utf8')));
       },
     );
-    request.on('timeout', () => request.destroy(new Error('Source timeout')));
+    request.setTimeout(15000, () => request.destroy(new Error('Source timeout')));
     request.on('error', reject);
   });
 }
 
-export async function fetchTavilyFallback(source, { apiKey = process.env.TAVILY_API_KEY, fetchImpl = fetch } = {}) {
-  if (!apiKey) return [];
+const BOT_BLOCK_RE = /just a moment|verify you are human|access denied|enable javascript|attention required! \| cloudflare/i;
+
+export async function fetchTavilyFallback(source, { apiKey = process.env.TAVILY_API_KEY, fetchImpl = fetch, diagnostics = [] } = {}) {
+  if (!apiKey) {
+    diagnostics.push('tavily: TAVILY_API_KEY unset');
+    return [];
+  }
   const upstream = [];
   const externalUrls = [...new Set(source.originalUrls || [])]
     .filter((raw) => {
       try {
         const u = new URL(raw);
-        return u.protocol === 'https:' && u.hostname !== 'techwhoknows.com' && !u.hostname.endsWith('.techwhoknows.com');
+        return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname !== 'techwhoknows.com' && !u.hostname.endsWith('.techwhoknows.com');
       } catch {
         return false;
       }
     })
-    .slice(0, 3);
+    .slice(0, 5);
 
-  const pushEntry = (url, rawText) => {
+  const pushEntry = (url, rawText, minLength = 300) => {
     const text = decodeHtmlEntities(String(rawText || ''))
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 16000);
-    if (text.length < 300 || /just a moment|verify you are human|access denied/i.test(text.slice(0, 600))) return;
+    if (text.length < minLength) {
+      diagnostics.push(`tavily(${url}): text too short (${text.length} < ${minLength})`);
+      return;
+    }
+    if (BOT_BLOCK_RE.test(text.slice(0, 600))) {
+      diagnostics.push(`tavily(${url}): bot-check page`);
+      return;
+    }
     upstream.push({
       url,
       text,
@@ -153,13 +174,18 @@ export async function fetchTavilyFallback(source, { apiKey = process.env.TAVILY_
       });
       if (res.ok) {
         const data = await res.json().catch(() => null);
-        for (const item of data?.results || []) {
-          if (item?.url && item?.raw_content) pushEntry(item.url, item.raw_content);
+        const items = data?.results || [];
+        if (!items.length) diagnostics.push('tavily-extract: 0 results');
+        for (const item of items) {
+          if (item?.url && item?.raw_content) pushEntry(item.url, item.raw_content, 300);
         }
       } else {
+        diagnostics.push(`tavily-extract: HTTP ${res.status}`);
         await res.body?.cancel().catch(() => {});
       }
-    } catch {}
+    } catch (err) {
+      diagnostics.push(`tavily-extract: ${err?.message || 'error'}`);
+    }
   }
 
   if (!upstream.length && source.title) {
@@ -177,50 +203,86 @@ export async function fetchTavilyFallback(source, { apiKey = process.env.TAVILY_
       });
       if (res.ok) {
         const data = await res.json().catch(() => null);
-        for (const item of data?.results || []) {
-          if (item?.url && (item?.raw_content || item?.content)) {
-            pushEntry(item.url, item.raw_content || item.content);
+        const items = data?.results || [];
+        if (!items.length) diagnostics.push('tavily-search: 0 results');
+        for (const item of items) {
+          if (item?.url && item?.raw_content) {
+            pushEntry(item.url, item.raw_content, 300);
+          } else if (item?.url && item?.content) {
+            // Tavily search snippets are typically 150-400 chars when raw_content is unavailable.
+            pushEntry(item.url, item.content, 120);
           }
         }
       } else {
+        diagnostics.push(`tavily-search: HTTP ${res.status}`);
         await res.body?.cancel().catch(() => {});
       }
-    } catch {}
+    } catch (err) {
+      diagnostics.push(`tavily-search: ${err?.message || 'error'}`);
+    }
   }
 
   return upstream;
 }
 
-export async function collectEvidence(sources, read = readPublicPage, { tavilyKey = process.env.TAVILY_API_KEY, fetchImpl = fetch } = {}) {
+export async function collectEvidence(sources, read = readPublicPage, { tavilyKey = process.env.TAVILY_API_KEY, fetchImpl = fetch, log = console.error } = {}) {
   const results = await Promise.all(
     sources.map(async (source, idx) => {
       let upstream = [];
-      for (const url of [...new Set(source.originalUrls || [])].slice(0, 3)) {
+      const diagnostics = [];
+      const candidateUrls = [...new Set(source.originalUrls || [])].slice(0, 5);
+      if (!candidateUrls.length) diagnostics.push('no originalUrls');
+      for (const url of candidateUrls) {
         try {
           const host = new URL(url).hostname;
-          if (host === 'techwhoknows.com' || host.endsWith('.techwhoknows.com')) continue;
+          if (host === 'techwhoknows.com' || host.endsWith('.techwhoknows.com')) {
+            diagnostics.push(`skip internal (${host})`);
+            continue;
+          }
           const html = await read(url);
           const text = extractReadableText(html);
-          if (text.length < 300 || /just a moment|verify you are human|access denied/i.test(text.slice(0, 600))) continue;
+          if (text.length < 300) {
+            diagnostics.push(`direct(${url}): text too short (${text.length})`);
+            continue;
+          }
+          if (BOT_BLOCK_RE.test(text.slice(0, 600))) {
+            diagnostics.push(`direct(${url}): bot-check page`);
+            continue;
+          }
           upstream.push({
             url,
             text,
             sha256: createHash('sha256').update(text).digest('hex'),
             retrievedAt: new Date().toISOString(),
           });
-        } catch {}
+        } catch (err) {
+          diagnostics.push(`direct(${url}): ${err?.message || 'error'}`);
+        }
       }
       if (!upstream.length && tavilyKey) {
-        upstream = await fetchTavilyFallback(source, { apiKey: tavilyKey, fetchImpl });
+        upstream = await fetchTavilyFallback(source, { apiKey: tavilyKey, fetchImpl, diagnostics });
+      } else if (!upstream.length && !tavilyKey) {
+        diagnostics.push('tavily: TAVILY_API_KEY unset');
       }
       if (!upstream.length) {
-        if (idx === 0) throw new Error(`Original source verification blocked for ${source.id}`);
+        if (idx === 0) {
+          const detail = diagnostics.slice(0, 6).join('; ');
+          if (detail) log(`[twk-podcast] Source evidence diagnostics for ${source.id}: ${detail}`);
+          const err = new Error(`Original source verification blocked for ${source.id}`);
+          err.sourceBlocked = true;
+          err.diagnostics = diagnostics;
+          throw err;
+        }
         return null;
       }
       return { ...source, upstream };
     }),
   );
   const valid = results.filter(Boolean);
-  if (!valid.length) throw new Error(`Original source verification blocked for ${sources[0]?.id || 'src-1'}`);
+  if (!valid.length) {
+    const err = new Error(`Original source verification blocked for ${sources[0]?.id || 'src-1'}`);
+    err.sourceBlocked = true;
+    throw err;
+  }
   return valid;
 }
