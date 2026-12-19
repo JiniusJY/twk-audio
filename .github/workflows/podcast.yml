@@ -83,6 +83,7 @@ jobs:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
           FISH_AUDIO_API_KEY: ${{ secrets.FISH_AUDIO_API_KEY }}
+          BRIGHTDATA_API_KEY: ${{ secrets.BRIGHTDATA_API_KEY }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           TWK_AUTOMATION_URL: ${{ secrets.TWK_AUTOMATION_URL }}
           AUTOMATION_INGEST_SECRET: ${{ secrets.AUTOMATION_SECRET_PUBLISH || secrets.AUTOMATION_INGEST_SECRET }}

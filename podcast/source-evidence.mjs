@@ -126,14 +126,59 @@ export function readPublicPage(raw, hops = 0) {
 }
 
 const BOT_BLOCK_RE = /just a moment|verify you are human|access denied|enable javascript|attention required! \| cloudflare/i;
+const BRIGHTDATA_MCP_ENDPOINT = 'https://mcp.brightdata.com/mcp';
 
-export async function fetchTavilyFallback(source, { apiKey = process.env.TAVILY_API_KEY, fetchImpl = fetch, diagnostics = [] } = {}) {
-  if (!apiKey) {
-    diagnostics.push('tavily: TAVILY_API_KEY unset');
-    return [];
+/** Strips invisible zero-width/bidi characters and control chars from untrusted external text. */
+export function sanitiseExternalText(raw) {
+  return String(raw || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ')
+    .trim();
+}
+
+/** Strips Bright Data's untrusted-content wrapper markers and sanitises the inner payload. */
+export function unwrapBrightDataText(raw) {
+  const s = String(raw || '');
+  const begin = s.match(/=====UNTRUSTED_[a-f0-9]+_BEGIN=====\r?\n/i);
+  const end = s.match(/\r?\n=====UNTRUSTED_[a-f0-9]+_END=====/i);
+  if (begin?.index !== undefined && end?.index !== undefined && end.index > begin.index) {
+    return sanitiseExternalText(s.slice(begin.index + begin[0].length, end.index));
   }
-  const upstream = [];
-  const externalUrls = [...new Set(source.originalUrls || [])]
+  return sanitiseExternalText(s);
+}
+
+/** Parses either a plain JSON MCP response body or an SSE `data:` event stream. */
+export function parseBrightDataMcpBody(body) {
+  const trimmed = String(body || '').trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  const dataLines = trimmed
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trim())
+    .filter(Boolean);
+  for (let i = dataLines.length - 1; i >= 0; i--) {
+    try {
+      return JSON.parse(dataLines[i]);
+    } catch {
+      // Keep scanning backwards for a valid JSON event payload.
+    }
+  }
+  return null;
+}
+
+function redactToken(msg) {
+  return String(msg || 'error').replace(/token=[^&\s"']+/gi, 'token=***');
+}
+
+function extractExternalUrls(source, max = 5) {
+  return [...new Set(source.originalUrls || [])]
     .filter((raw) => {
       try {
         const u = new URL(raw);
@@ -142,7 +187,198 @@ export async function fetchTavilyFallback(source, { apiKey = process.env.TAVILY_
         return false;
       }
     })
-    .slice(0, 5);
+    .slice(0, max);
+}
+
+function isUsableBrightDataSearchUrl(rawUrl) {
+  if (!/^https?:\/\//i.test(rawUrl)) return false;
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (host === 'techwhoknows.com' || host.endsWith('.techwhoknows.com')) return false;
+    if (host === 'accounts.google.com' || host === 'support.google.com' || host === 'policies.google.com') return false;
+    if ((host === 'google.com' || host === 'www.google.com') && u.pathname.startsWith('/search')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseBrightDataSearchResults(inner) {
+  const seen = new Set();
+  const out = [];
+  try {
+    const obj = JSON.parse(inner);
+    const items = [...(obj?.organic ?? []), ...(obj?.news ?? []), ...(obj?.results ?? [])];
+    for (const item of items) {
+      const candidateUrl = typeof item?.link === 'string' ? item.link : typeof item?.url === 'string' ? item.url : '';
+      if (!candidateUrl || !isUsableBrightDataSearchUrl(candidateUrl) || seen.has(candidateUrl)) continue;
+      seen.add(candidateUrl);
+      const snippet = item?.snippet ?? item?.description;
+      out.push({
+        url: candidateUrl,
+        snippet: typeof snippet === 'string' && snippet.trim() ? snippet.trim() : '',
+      });
+      if (out.length >= 6) break;
+    }
+    return out;
+  } catch {
+    const linkRe = /\[([^\]\n]{3,200})\]\((https?:\/\/[^\s)]+)\)/g;
+    let match;
+    while ((match = linkRe.exec(inner)) !== null) {
+      const candidateUrl = match[2].trim();
+      if (!isUsableBrightDataSearchUrl(candidateUrl) || seen.has(candidateUrl)) continue;
+      seen.add(candidateUrl);
+      out.push({ url: candidateUrl, snippet: '' });
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+}
+
+export async function fetchBrightDataFallback(source, { apiKey = process.env.BRIGHTDATA_API_KEY, fetchImpl = fetch, diagnostics = [] } = {}) {
+  const token = String(apiKey || '').trim();
+  if (!token) {
+    diagnostics.push('brightdata: BRIGHTDATA_API_KEY unset');
+    return [];
+  }
+
+  const endpoint = `${BRIGHTDATA_MCP_ENDPOINT}?token=${encodeURIComponent(token)}`;
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+  };
+
+  let sessionId = null;
+  try {
+    const initRes = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'twk-podcast', version: '1.0' },
+        },
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!initRes.ok) {
+      diagnostics.push(`brightdata-init: HTTP ${initRes.status}`);
+      await initRes.body?.cancel().catch(() => {});
+      return [];
+    }
+    sessionId = initRes.headers?.get?.('mcp-session-id') || null;
+    await initRes.text().catch(() => {});
+  } catch (err) {
+    diagnostics.push(`brightdata-init: ${redactToken(err?.message)}`);
+    return [];
+  }
+
+  const callTool = async (toolName, args) => {
+    try {
+      const res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: toolName, arguments: args },
+        }),
+        signal: AbortSignal.timeout(25000),
+      });
+      if (!res.ok) {
+        diagnostics.push(`brightdata-${toolName}: HTTP ${res.status}`);
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const parsed = parseBrightDataMcpBody(await res.text());
+      const text = parsed?.result?.content?.[0]?.text;
+      if (typeof text !== 'string' || !text.trim()) return null;
+      return unwrapBrightDataText(text);
+    } catch (err) {
+      diagnostics.push(`brightdata-${toolName}: ${redactToken(err?.message)}`);
+      return null;
+    }
+  };
+
+  const upstream = [];
+  const pushEntry = (url, rawText, minLength = 300) => {
+    const text = decodeHtmlEntities(sanitiseExternalText(rawText))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 16000);
+    if (text.length < minLength) {
+      diagnostics.push(`brightdata(${url}): text too short (${text.length} < ${minLength})`);
+      return false;
+    }
+    if (BOT_BLOCK_RE.test(text.slice(0, 600))) {
+      diagnostics.push(`brightdata(${url}): bot-check page`);
+      return false;
+    }
+    upstream.push({
+      url,
+      text,
+      sha256: createHash('sha256').update(text).digest('hex'),
+      retrievedAt: new Date().toISOString(),
+    });
+    return true;
+  };
+
+  const extractScrapedContent = (inner) => {
+    if (!inner) return null;
+    try {
+      const obj = JSON.parse(inner);
+      if (typeof obj?.content === 'string' && obj.content.trim()) return obj.content;
+    } catch {
+      // Plain markdown response fallback.
+    }
+    return inner;
+  };
+
+  const externalUrls = extractExternalUrls(source, 3);
+  for (const url of externalUrls) {
+    if (upstream.length >= 2) break;
+    const inner = await callTool('scrape_as_markdown', { url });
+    const content = extractScrapedContent(inner);
+    if (content) pushEntry(url, content, 300);
+  }
+
+  if (!upstream.length && source.title) {
+    const searchInner = await callTool('search_engine', { query: source.title, engine: 'google' });
+    const items = searchInner ? parseBrightDataSearchResults(searchInner) : [];
+    if (!items.length) {
+      diagnostics.push('brightdata-search: 0 results');
+    } else {
+      for (const item of items.slice(0, 2)) {
+        if (upstream.length >= 2) break;
+        const inner = await callTool('scrape_as_markdown', { url: item.url });
+        const content = extractScrapedContent(inner);
+        const added = content ? pushEntry(item.url, content, 300) : false;
+        if (!added && item.snippet) {
+          pushEntry(item.url, item.snippet, 120);
+        }
+      }
+    }
+  }
+
+  return upstream;
+}
+
+export async function fetchTavilyFallback(source, { apiKey = process.env.TAVILY_API_KEY, fetchImpl = fetch, diagnostics = [] } = {}) {
+  if (!apiKey) {
+    diagnostics.push('tavily: TAVILY_API_KEY unset');
+    return [];
+  }
+  const upstream = [];
+  const externalUrls = extractExternalUrls(source, 5);
 
   const pushEntry = (url, rawText, minLength = 300) => {
     const text = decodeHtmlEntities(String(rawText || ''))
@@ -226,7 +462,7 @@ export async function fetchTavilyFallback(source, { apiKey = process.env.TAVILY_
   return upstream;
 }
 
-export async function collectEvidence(sources, read = readPublicPage, { tavilyKey = process.env.TAVILY_API_KEY, fetchImpl = fetch, log = console.error } = {}) {
+export async function collectEvidence(sources, read = readPublicPage, { brightDataKey = process.env.BRIGHTDATA_API_KEY, tavilyKey = process.env.TAVILY_API_KEY, fetchImpl = fetch, log = console.error } = {}) {
   const results = await Promise.all(
     sources.map(async (source, idx) => {
       let upstream = [];
@@ -260,6 +496,11 @@ export async function collectEvidence(sources, read = readPublicPage, { tavilyKe
           diagnostics.push(`direct(${url}): ${err?.message || 'error'}`);
         }
       }
+      if (!upstream.length && brightDataKey) {
+        upstream = await fetchBrightDataFallback(source, { apiKey: brightDataKey, fetchImpl, diagnostics });
+      } else if (!upstream.length && !brightDataKey) {
+        diagnostics.push('brightdata: BRIGHTDATA_API_KEY unset');
+      }
       if (!upstream.length && tavilyKey) {
         upstream = await fetchTavilyFallback(source, { apiKey: tavilyKey, fetchImpl, diagnostics });
       } else if (!upstream.length && !tavilyKey) {
@@ -267,7 +508,7 @@ export async function collectEvidence(sources, read = readPublicPage, { tavilyKe
       }
       if (!upstream.length) {
         if (idx === 0) {
-          const detail = diagnostics.slice(0, 6).join('; ');
+          const detail = diagnostics.slice(0, 10).join('; ');
           if (detail) log(`[twk-podcast] Source evidence diagnostics for ${source.id}: ${detail}`);
           const err = new Error(`Original source verification blocked for ${source.id}`);
           err.sourceBlocked = true;

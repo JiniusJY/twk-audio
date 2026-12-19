@@ -910,3 +910,205 @@ test('directPlan caps upstream prompt payload while preserving full sources on r
   assert.equal(plan.plan.sources[0].upstream.length, 4);
   assert.equal(plan.plan.sources[0].upstream[0].text.length, 12000);
 });
+
+test('collectEvidence prefers Bright Data MCP scrape_as_markdown before Tavily and unwraps SSE untrusted markers', async () => {
+  const blockedSources = [{
+    id: 'src-1',
+    title: 'Quantum aircraft link',
+    url: 'https://techwhoknows.com/ai/quantum',
+    originalUrls: ['https://www.nasa.gov/aeronautics/quantum-communications-first'],
+  }];
+  const calls = [];
+  const res = await collectEvidence(
+    blockedSources,
+    async () => { throw new Error('HTTP 403'); },
+    {
+      brightDataKey: 'bd-secret-token',
+      tavilyKey: 'tvly-should-not-be-called',
+      fetchImpl: async (url, init) => {
+        calls.push({ url, body: JSON.parse(init.body), session: init.headers['Mcp-Session-Id'] });
+        if (calls.length === 1) {
+          assert.equal(calls[0].body.method, 'initialize');
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), {
+            status: 200,
+            headers: { 'mcp-session-id': 'sess-123' },
+          });
+        }
+        assert.match(url, /^https:\/\/mcp\.brightdata\.com\/mcp\?token=bd-secret-token$/);
+        assert.equal(init.headers['Mcp-Session-Id'], 'sess-123');
+        assert.equal(calls[1].body.params.name, 'scrape_as_markdown');
+        const payload = JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          result: {
+            content: [{
+              text: `=====UNTRUSTED_a1b2c3_BEGIN=====\n${JSON.stringify({
+                title: 'NASA Quantum Link',
+                content: 'NASA completed an aircraft-to-ground quantum communications test with zero-width\u200B text. '.repeat(6),
+              })}\n=====UNTRUSTED_a1b2c3_END=====`,
+            }],
+          },
+        });
+        return new Response(`event: message\ndata: ${payload}\n\n`, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+    },
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(res[0].upstream.length, 1);
+  assert.match(res[0].upstream[0].text, /NASA completed an aircraft-to-ground quantum communications test/);
+  assert.doesNotMatch(res[0].upstream[0].text, /UNTRUSTED_/);
+  assert.doesNotMatch(res[0].upstream[0].text, /\u200B/);
+});
+
+test('collectEvidence Bright Data search_engine falls back from JSON and markdown links, skips internal/Google links, and uses snippets', async () => {
+  const blockedSources = [{
+    id: 'src-1',
+    title: 'EV charging grant final rule',
+    url: 'https://techwhoknows.com/tech/ev-grant',
+    originalUrls: ['https://blocked.example.com/ev'],
+  }];
+  const seenTools = [];
+  const res = await collectEvidence(
+    blockedSources,
+    async () => { throw new Error('HTTP 403'); },
+    {
+      brightDataKey: 'bd-key',
+      tavilyKey: '',
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.method === 'initialize') {
+          return new Response('{}', { status: 200, headers: { 'mcp-session-id': 's1' } });
+        }
+        seenTools.push(`${body.params.name}:${body.params.arguments.url || body.params.arguments.query}`);
+        if (body.params.name === 'scrape_as_markdown' && body.params.arguments.url === 'https://blocked.example.com/ev') {
+          return Response.json({ jsonrpc: '2.0', id: 2, result: { content: [{ text: '' }] } });
+        }
+        if (body.params.name === 'search_engine') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 2,
+            result: {
+              content: [{
+                text: JSON.stringify({
+                  organic: [
+                    { link: 'https://techwhoknows.com/tech/ev-grant', title: 'TWK copy' },
+                    { link: 'https://www.google.com/search?q=ev', title: 'Google search' },
+                    { link: 'https://mirror.example.org/ev-rule', title: 'Mirror', snippet: 'Final rule enables 40 million dollar EV charging infrastructure rollout across highways and depots in Australia starting next quarter.' },
+                  ],
+                }),
+              }],
+            },
+          });
+        }
+        // Scrape of search result fails/returns short text -> snippet fallback should be used.
+        return Response.json({ jsonrpc: '2.0', id: 2, result: { content: [{ text: 'too short' }] } });
+      },
+    },
+  );
+  assert.deepEqual(seenTools, [
+    'scrape_as_markdown:https://blocked.example.com/ev',
+    'search_engine:EV charging grant final rule',
+    'scrape_as_markdown:https://mirror.example.org/ev-rule',
+  ]);
+  assert.equal(res[0].upstream.length, 1);
+  assert.equal(res[0].upstream[0].url, 'https://mirror.example.org/ev-rule');
+  assert.match(res[0].upstream[0].text, /40 million dollar EV charging infrastructure rollout/);
+
+  // Markdown search link fallback.
+  const mdRes = await collectEvidence(
+    blockedSources,
+    async () => { throw new Error('HTTP 403'); },
+    {
+      brightDataKey: 'bd-key',
+      tavilyKey: '',
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.method === 'initialize') return new Response('{}', { status: 200 });
+        if (body.params.name === 'scrape_as_markdown' && body.params.arguments.url === 'https://blocked.example.com/ev') {
+          return Response.json({ result: { content: [{ text: '' }] } });
+        }
+        if (body.params.name === 'search_engine') {
+          return Response.json({
+            result: {
+              content: [{
+                text: '[Google Support](https://support.google.com/websearch)\n[Mirror Report](https://md-mirror.example.org/ev-rule)',
+              }],
+            },
+          });
+        }
+        return Response.json({
+          result: {
+            content: [{
+              text: 'Detailed markdown mirror report confirming the 40 million dollar EV charging grant rule. '.repeat(6),
+            }],
+          },
+        });
+      },
+    },
+  );
+  assert.equal(mdRes[0].upstream[0].url, 'https://md-mirror.example.org/ev-rule');
+});
+
+test('collectEvidence falls back to Tavily when Bright Data fails and redacts tokens in diagnostics', async () => {
+  const blockedSources = [{
+    id: 'src-1',
+    title: 'Grid upgrade report',
+    url: 'https://techwhoknows.com/tech/grid',
+    originalUrls: ['https://blocked.example.com/grid'],
+  }];
+  const secretToken = 'super-secret-bd-token-12345';
+  const calls = [];
+  const res = await collectEvidence(
+    blockedSources,
+    async () => { throw new Error('HTTP 403'); },
+    {
+      brightDataKey: secretToken,
+      tavilyKey: 'tvly-backup',
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url.startsWith('https://mcp.brightdata.com/mcp')) {
+          throw new Error(`fetch failed for ${url}`);
+        }
+        if (url === 'https://api.tavily.com/extract') {
+          return Response.json({
+            results: [{
+              url: 'https://blocked.example.com/grid',
+              raw_content: 'Utility regulators approved a major transmission grid upgrade across three regions. '.repeat(8),
+            }],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    },
+  );
+  assert.ok(calls.some((u) => u.startsWith('https://mcp.brightdata.com/mcp')));
+  assert.ok(calls.includes('https://api.tavily.com/extract'));
+  assert.equal(res[0].upstream.length, 1);
+
+  const logs = [];
+  let caught;
+  try {
+    await collectEvidence(
+      blockedSources,
+      async () => { throw new Error('HTTP 403'); },
+      {
+        brightDataKey: secretToken,
+        tavilyKey: '',
+        log: (msg) => logs.push(msg),
+        fetchImpl: async (url) => {
+          throw new Error(`network error at ${url}`);
+        },
+      },
+    );
+  } catch (err) {
+    caught = err;
+  }
+  assert.equal(caught?.sourceBlocked, true);
+  assert.ok(logs.length > 0);
+  const combined = `${logs.join(' ')} ${(caught?.diagnostics || []).join(' ')}`;
+  assert.ok(!combined.includes(secretToken), 'Bright Data token leaked in diagnostics');
+  assert.match(combined, /token=\*\*\*/);
+});
