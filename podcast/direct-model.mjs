@@ -82,7 +82,7 @@ export async function directJson(config, messages, { exclude = [], fetchImpl = f
           method: 'POST',
           headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(300000),
+          signal: AbortSignal.timeout(210000),
         });
       } catch (error) {
         if (error?.name === 'TimeoutError') {

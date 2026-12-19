@@ -703,3 +703,210 @@ test('resolveEpisodePlan skips blocked src-1 stories in auto mode and does not r
     /Original source verification blocked for src-1/,
   );
 });
+
+test('directReview caches passing slices via passedSlices, re-audits modified slices, and invalidates on writerModels overlap', async () => {
+  const upstreamText = 'Verified report states the satellite fires thrusters every three then four days. '.repeat(8);
+  const sources = [{
+    id: 'src-1',
+    title: 'Mission update',
+    url: 'https://site/story',
+    originalUrls: ['https://agency.test/hera'],
+    upstream: [{ url: 'https://agency.test/hera', text: upstreamText }],
+  }];
+  const turns = Array.from({ length: 8 }, (_, i) => ({
+    speaker: i % 2 ? 'B' : 'A',
+    text: i === 6 ? 'Speculative five-day adaptive thruster claim.' : `Grounded point ${i} about three then four days.`,
+    citations: ['src-1'],
+  }));
+  const cfg = { base: 'https://integrate.api.nvidia.com/v1', models: ['writer', 'reviewer'], key: 'k' };
+  const passedSlices = new Map();
+  const calledSlices = [];
+  let fixed = false;
+  const mockCall = async (_cfg, messages) => {
+    const prompt = messages[1].content;
+    const isSlice0 = prompt.includes('turns 0 to 3');
+    calledSlices.push(isSlice0 ? 0 : 1);
+    const indices = isSlice0 ? [0, 1, 2, 3] : [4, 5, 6, 7];
+    if (!isSlice0 && !fixed) {
+      return {
+        model: 'reviewer',
+        data: {
+          issues: [],
+          centralClaims: [{
+            claim: 'Thruster cadence',
+            sourceId: 'src-1',
+            url: 'https://agency.test/hera',
+            quote: 'Verified report states the satellite fires thrusters every three then four days',
+            kind: 'primary',
+            verified: true,
+          }],
+          turns: indices.map((index) => index === 6
+            ? { index, supported: false, sourceIds: ['src-1'], reason: 'Unsupported adaptive five-day claim' }
+            : { index, supported: true, sourceIds: ['src-1'], reason: 'Supported' }),
+        },
+      };
+    }
+    return {
+      model: 'reviewer',
+      data: {
+        issues: [],
+        centralClaims: [{
+          claim: 'Thruster cadence',
+          sourceId: 'src-1',
+          url: 'https://agency.test/hera',
+          quote: 'Verified report states the satellite fires thrusters every three then four days',
+          kind: 'primary',
+          verified: true,
+        }],
+        turns: indices.map((index) => ({ index, supported: true, sourceIds: ['src-1'], reason: 'Supported' })),
+      },
+    };
+  };
+
+  await assert.rejects(
+    () => directReview(
+      { sources, turns, hosts: { A: { name: 'Jade' }, B: { name: 'Alok' } }, writerModels: ['writer'] },
+      { config: cfg, batchSize: 4, concurrency: 1, passedSlices, call: mockCall },
+    ),
+    /turn 6 unsupported/,
+  );
+  assert.deepEqual(calledSlices, [0, 1]);
+  assert.equal(passedSlices.size, 1);
+
+  fixed = true;
+  turns[6] = { ...turns[6], text: 'The satellite fires thrusters every three then four days.' };
+  calledSlices.length = 0;
+  const res = await directReview(
+    { sources, turns, hosts: { A: { name: 'Jade' }, B: { name: 'Alok' } }, writerModels: ['writer'] },
+    { config: cfg, batchSize: 4, concurrency: 1, passedSlices, call: mockCall },
+  );
+  assert.equal(res.ok, true);
+  assert.deepEqual(calledSlices, [1]);
+  assert.equal(passedSlices.size, 2);
+
+  // If writerModels later includes the cached reviewer model, the cache entry must be invalidated.
+  calledSlices.length = 0;
+  await directReview(
+    { sources, turns, hosts: { A: { name: 'Jade' }, B: { name: 'Alok' } }, writerModels: ['reviewer'] },
+    {
+      config: { base: cfg.base, models: ['reviewer', 'backup-reviewer'], key: 'k' },
+      batchSize: 4,
+      concurrency: 1,
+      passedSlices,
+      call: async (_cfg, messages) => {
+        const isSlice0 = messages[1].content.includes('turns 0 to 3');
+        calledSlices.push(isSlice0 ? 0 : 1);
+        const indices = isSlice0 ? [0, 1, 2, 3] : [4, 5, 6, 7];
+        return {
+          model: 'backup-reviewer',
+          data: {
+            issues: [],
+            centralClaims: [{
+              claim: 'Thruster cadence',
+              sourceId: 'src-1',
+              url: 'https://agency.test/hera',
+              quote: 'Verified report states the satellite fires thrusters every three then four days',
+              kind: 'primary',
+              verified: true,
+            }],
+            turns: indices.map((index) => ({ index, supported: true, sourceIds: ['src-1'], reason: 'Supported' })),
+          },
+        };
+      },
+    },
+  );
+  assert.deepEqual(calledSlices, [0, 1]);
+});
+
+test('directRepairTurns uses temperature 0.1 and adds escalation notice for repeatIndices', async () => {
+  const sources = [{
+    id: 'src-1',
+    title: 'Truce update',
+    url: 'https://site/story',
+    originalUrls: ['https://news.test/truce'],
+    upstream: [{ url: 'https://news.test/truce', text: 'The tariff truce is due to expire on Jan 10.'.repeat(10) }],
+  }];
+  const script = {
+    hosts: { A: { name: 'Jade' }, B: { name: 'Alok' } },
+    turns: [
+      { speaker: 'A', text: 'What does the filing say?', citations: [] },
+      { speaker: 'B', text: 'Tariffs definitely snap back on Jan 11.', citations: ['src-1'] },
+    ],
+  };
+  let seenOpts;
+  let seenPrompt = '';
+  const repaired = await directRepairTurns(
+    {
+      script,
+      sources,
+      flaggedTurns: [{ index: 1, reason: 'Unsupported prediction' }],
+      repeatIndices: [1],
+    },
+    {
+      config: { base: 'https://integrate.api.nvidia.com/v1', models: ['writer', 'reviewer'], key: 'k' },
+      call: async (_cfg, messages, opts) => {
+        seenPrompt = messages[1].content;
+        seenOpts = opts;
+        return {
+          model: 'writer',
+          data: {
+            replacements: [{ index: 1, speaker: 'B', text: 'The truce is due to expire on Jan 10.', citations: ['src-1'] }],
+          },
+        };
+      },
+    },
+  );
+  assert.equal(seenOpts.temperature, 0.1);
+  assert.match(seenPrompt, /CRITICAL: Turn indices \[1\] failed audit in an earlier repair round/);
+  assert.equal(repaired.turns[1].text, 'The truce is due to expire on Jan 10.');
+});
+
+test('directPlan caps upstream prompt payload while preserving full sources on returned plan', async () => {
+  const longText = 'A'.repeat(12000);
+  const sources = [{
+    id: 'src-1',
+    title: 'Long report',
+    url: 'https://site/story',
+    originalUrls: ['https://u1.test', 'https://u2.test', 'https://u3.test', 'https://u4.test'],
+    upstream: [
+      { url: 'https://u1.test', text: longText },
+      { url: 'https://u2.test', text: longText },
+      { url: 'https://u3.test', text: longText },
+      { url: 'https://u4.test', text: longText },
+    ],
+  }];
+  const snapshot = {
+    slug: 'ep-cap',
+    episodeNumber: 1,
+    title: 'Cap test',
+    hosts: { A: { name: 'Jade' }, B: { name: 'Alok' } },
+    sources,
+    subscribeTurns: [],
+  };
+  let promptSourcesParsed;
+  const plan = await directPlan(snapshot, 20, {
+    config: { base: 'https://integrate.api.nvidia.com/v1', models: ['writer', 'reviewer'], key: 'k' },
+    collect: async () => sources,
+    call: async (_cfg, messages) => {
+      const content = messages[1].content;
+      const jsonStart = content.lastIndexOf('[{"id":');
+      promptSourcesParsed = JSON.parse(content.slice(jsonStart));
+      return {
+        model: 'writer',
+        data: {
+          title: 'Cap test',
+          description: 'Desc',
+          targetMinutes: 15,
+          chapters: [
+            { title: 'One', brief: 'A', sourceIds: ['src-1'] },
+            { title: 'Two', brief: 'B', sourceIds: ['src-1'] },
+          ],
+        },
+      };
+    },
+  });
+  assert.equal(promptSourcesParsed[0].upstream.length, 3);
+  assert.equal(promptSourcesParsed[0].upstream[0].text.length, 8000);
+  assert.equal(plan.plan.sources[0].upstream.length, 4);
+  assert.equal(plan.plan.sources[0].upstream[0].text.length, 12000);
+});

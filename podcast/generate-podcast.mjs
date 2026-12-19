@@ -1169,7 +1169,10 @@ async function writeEpisode(episodesRoot) {
   }
 
   let audit;
-  for (let repairRound = 0; repairRound <= 2; repairRound++) {
+  const passedSlices = new Map();
+  const turnRepairCounts = new Map();
+  const maxRepairRounds = 4;
+  for (let repairRound = 0; repairRound <= maxRepairRounds; repairRound++) {
     const reviewRequest = {
       action: "review-script", sources: episode.sources, hosts: script.hosts,
       turns: script.turns, writerModels: script.writerModels,
@@ -1196,7 +1199,7 @@ async function writeEpisode(episodesRoot) {
     }
     try {
       audit = direct
-        ? await withRetry(() => directReview(reviewRequest), {
+        ? await withRetry(() => directReview(reviewRequest, { passedSlices }), {
             label: "Evidence review",
             attempts: 3,
             shouldRetry: (err) => !err?.auditFailure && /TimeoutError|aborted due to timeout|Invalid model JSON|expected \d+ audited turns|missing or duplicate turn indices/i.test(String(err?.message || err)),
@@ -1212,20 +1215,23 @@ async function writeEpisode(episodesRoot) {
       const rawFlagged = err?.auditFailure?.unsupportedTurns || [];
       const issues = err?.auditFailure?.issues || [];
       const flagged = rawFlagged.length ? rawFlagged : extractIssueTurnTargets(issues, script.turns);
-      if (!direct || repairRound === 2 || (!flagged.length && !issues.length)) {
+      if (!direct || repairRound === maxRepairRounds || (!flagged.length && !issues.length)) {
         throw err;
       }
       if (!flagged.length) {
-        log(`Evidence review reported general issue(s) without turn indices; retrying review (${repairRound + 1}/2)...`);
+        log(`Evidence review reported general issue(s) without turn indices; retrying review (${repairRound + 1}/${maxRepairRounds})...`);
         continue;
       }
-      log(`Repairing ${flagged.length} flagged turn(s) before re-review (round ${repairRound + 1}/2)...`);
+      const repeatIndices = flagged.filter((f) => (turnRepairCounts.get(f.index) || 0) >= 1).map((f) => f.index);
+      for (const f of flagged) turnRepairCounts.set(f.index, (turnRepairCounts.get(f.index) || 0) + 1);
+      log(`Repairing ${flagged.length} flagged turn(s) before re-review (round ${repairRound + 1}/${maxRepairRounds})...`);
       const repaired = await withRetry(
         () => directRepairTurns({
           script,
           sources: episode.sources,
           flaggedTurns: flagged,
           issues,
+          repeatIndices,
         }),
         {
           label: "Turn repair",

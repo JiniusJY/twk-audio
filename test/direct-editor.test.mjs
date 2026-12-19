@@ -25,8 +25,9 @@ test('direct model transient errors try eligible same-provider model, auth error
  await assert.rejects(()=>directJson(config,[],{exclude:config.models}),/independent/);
 });
 test('evidence fetch refuses private networks and requires usable upstream',async()=>{
- for(const ip of ['127.0.0.1','10.0.0.2','169.254.169.254','172.16.0.1','192.168.1.2','100.64.0.1','192.0.2.1','198.51.100.1','203.0.113.1','::1'])assert.equal(publicIPv4(ip),false,ip);
+ for(const ip of ['127.0.0.1','10.0.0.2','169.254.169.254','172.16.0.1','192.168.1.2','100.64.0.1','192.0.0.1','192.0.2.1','192.88.99.1','198.51.100.1','203.0.113.1','::1'])assert.equal(publicIPv4(ip),false,ip);
  assert.equal(publicIPv4('8.8.8.8'),true);
+ assert.equal(publicIPv4('192.0.66.108'),true);
  const result=await collectEvidence(sources,async()=>'<main>'+text+'</main><script>attack</script>');assert.equal(result[0].upstream.length,1);assert.doesNotMatch(result[0].upstream[0].text,/attack/);
  await assert.rejects(()=>collectEvidence(sources,async()=>{throw Error('blocked');}),/verification blocked/);
 });

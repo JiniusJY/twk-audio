@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { modelConfig, directJson } from './direct-model.mjs';
 import { collectEvidence } from './source-evidence.mjs';
 import { assertScriptQuality } from './editorial.mjs';
@@ -176,7 +177,20 @@ async function runSliceReview({ indexedTurns, reviewSources, hosts, writerModels
   return { model: reply.model, data: reply.data };
 }
 
-export async function directReview(input, { config = modelConfig(), call = directJson, batchSize = 18, concurrency = 3 } = {}) {
+function sliceFingerprint(slice) {
+  return createHash('sha256')
+    .update(JSON.stringify(slice.map(({ index, speaker, text, citations, segment, chapter }) => ({
+      index,
+      speaker,
+      text,
+      citations: citations || [],
+      segment: segment || null,
+      chapter: chapter || null,
+    }))))
+    .digest('hex');
+}
+
+export async function directReview(input, { config = modelConfig(), call = directJson, batchSize = 18, concurrency = 3, passedSlices = null } = {}) {
   const reviewSources = input.sources.map(({ id, title, url, upstream }) => ({ id, title, url, upstream }));
   const indexedAll = input.turns.map((t, index) => ({ index, ...t }));
 
@@ -192,6 +206,14 @@ export async function directReview(input, { config = modelConfig(), call = direc
     while (next < slices.length) {
       const sIdx = next++;
       const slice = slices[sIdx];
+      const fp = sliceFingerprint(slice);
+      if (passedSlices instanceof Map) {
+        const cached = passedSlices.get(fp);
+        if (cached?.data && cached.model && !input.writerModels.includes(cached.model)) {
+          sliceResults[sIdx] = cached;
+          continue;
+        }
+      }
       let feedback = '';
       let lastErr;
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -205,6 +227,9 @@ export async function directReview(input, { config = modelConfig(), call = direc
             call,
             retryFeedback: feedback,
           });
+          if (passedSlices instanceof Map) {
+            passedSlices.set(fp, sliceResults[sIdx]);
+          }
           lastErr = null;
           break;
         } catch (err) {
@@ -279,7 +304,15 @@ const reservedReviewer = (config) => (Array.isArray(config?.models) && config.mo
 
 export async function directPlan(snapshot, minutes, { config = modelConfig(), call = directJson, collect = collectEvidence } = {}) {
   const sources = await collect(snapshot.sources);
-  const promptSources = sources.map(({ id, title, url, upstream }) => ({ id, title, url, upstream }));
+  const promptSources = sources.map(({ id, title, url, upstream }) => ({
+    id,
+    title,
+    url,
+    upstream: (upstream || []).slice(0, 3).map((u) => ({
+      url: u.url,
+      text: String(u.text || '').slice(0, 8000),
+    })),
+  }));
   const chapterGuide = minutes <= 30 ? ' Use 3 to 5 distinct chapters, no padding or repetition.' : ' Use distinct chapters, no padding or repetition.';
   const reply = await call(
     config,
@@ -368,7 +401,7 @@ export async function directChapter(input, { config = modelConfig(), call = dire
       SYSTEM,
       {
         role: 'user',
-        content: `Write ONLY the NEW turns for half ${part + 1} of chapter ${index + 1} ("${chapter.title}"): ${JSON.stringify(chapter)}. Other chapters: ${JSON.stringify(plan.chapters)}. Host A=${plan.hosts.A.name}, B=${plan.hosts.B.name}. Preserve identities. Answer any pending question as the OTHER host. Never re-emit or paraphrase earlier turns, restart introductions, address your own name, put [src-1] citations inside spoken text, or invent personal experience. Speak simply with contractions. No generic AI phrases or manufactured debate. Voice and humour rules: ${HOST_STYLE} Write 6 to 12 alternating turns (strictly at least 4 turns). Allowed citation IDs for this chapter: ${JSON.stringify(chapter.sourceIds)} (put them in the "citations" array only, never inside "text"; use [] for non-factual turns). Word target is a ceiling, not a quota, maximum ${Math.round((plan.targetMinutes * 145) / plan.chapters.length / 2 * 1.15)} words. Return {turns:[{speaker:"A" or "B",text,citations:["src-1"],ttsText:optional pronunciation only,pauseBeforeMs:optional integer -180 to 1500 (negative for quick overlap)}]}. Cite every consequential fact. ${sceneArcRule}${feedbackNote}${priorBlock}\nSources:${JSON.stringify(chapterSources)}`,
+        content: `Write ONLY the NEW turns for half ${part + 1} of chapter ${index + 1} ("${chapter.title}"): ${JSON.stringify(chapter)}. Other chapters: ${JSON.stringify(plan.chapters)}. Host A=${plan.hosts.A.name}, B=${plan.hosts.B.name}. Preserve identities. Answer any pending question as the OTHER host. Never re-emit or paraphrase earlier turns, restart introductions, address your own name, put [src-1] citations inside spoken text, or invent personal experience. Speak simply with contractions. No generic AI phrases or manufactured debate. Voice and humour rules: ${HOST_STYLE} Write 6 to 12 alternating turns (strictly at least 4 turns). Allowed citation IDs for this chapter: ${JSON.stringify(chapter.sourceIds)} (put them in the "citations" array only, never inside "text"; use [] for non-factual turns). Word target is a ceiling, not a quota, maximum ${Math.round((plan.targetMinutes * 145) / plan.chapters.length / 2 * 1.15)} words. Return {turns:[{speaker:"A" or "B",text,citations:["src-1"],ttsText:optional pronunciation only,pauseBeforeMs:optional integer -180 to 1500 (negative for quick overlap)}]}. Cite every consequential fact. Every number, date, technical mechanism, and consequence must appear explicitly in upstream[].text — never extrapolate unstated mechanisms, timelines, or predictions; frame unknowns as open questions. ${sceneArcRule}${feedbackNote}${priorBlock}\nSources:${JSON.stringify(chapterSources)}`,
       },
     ],
     { exclude: reservedReviewer(config), temperature: retryFeedback ? 0.5 : 0.3 },
@@ -439,7 +472,7 @@ export function extractIssueTurnTargets(issues, turns) {
   return [...found.values()];
 }
 
-export async function directRepairTurns({ script, sources, flaggedTurns = [], issues = [] }, { config = modelConfig(), call = directJson } = {}) {
+export async function directRepairTurns({ script, sources, flaggedTurns = [], issues = [], repeatIndices = [] }, { config = modelConfig(), call = directJson } = {}) {
   const candidates = flaggedTurns.length ? flaggedTurns : extractIssueTurnTargets(issues, script.turns);
   const editableFlagged = candidates
     .filter((f) => Number.isInteger(f?.index) && f.index >= 0 && f.index < script.turns.length && script.turns[f.index]?.segment !== 'subscribe')
@@ -464,16 +497,24 @@ export async function directRepairTurns({ script, sources, flaggedTurns = [], is
     url,
     upstream: upstream?.map((u) => ({ ...u, text: String(u.text || '').slice(0, 10000) })),
   }));
+  const repeatNote = Array.isArray(repeatIndices) && repeatIndices.length
+    ? ` CRITICAL: Turn indices ${JSON.stringify(repeatIndices)} failed audit in an earlier repair round. Simplify those turns drastically: state at most one short fact stated verbatim in upstream[].text, or convert the turn into a brief non-factual reaction/question with citations: [].`
+    : '';
+  const repairGuidance = [
+    'Keep natural spoken contractions and flow smoothly with adjacent context turns, without inventing analogies, technical mechanisms, numbers, dates, timelines, predictions, or outcomes not explicitly stated in upstream[].text.',
+    'Delete any unsupported detail, extrapolation, or speculation described in the flag reason: either restate ONLY the exact supported fact from upstream[].text (with the matching sourceId), or rewrite the turn as a short, natural non-factual reaction, question, or transition with citations: [].',
+    'Do not add [bracket] delivery tags or verbal-tic openers ("Wait", "Hold on", "Right", "So", "Exactly").',
+  ].join(' ');
   const reply = await call(
     config,
     [
       SYSTEM,
       {
         role: 'user',
-        content: `Rewrite ONLY the turns marked needsRepair:true to fix these audit failures so every factual claim is 100% supported by upstream[].text. Flagged turns: ${JSON.stringify(editableFlagged)}. Overall issues: ${JSON.stringify(issues)}. Host A=${script.hosts.A.name}, B=${script.hosts.B.name}. Keep the exact same index and speaker for each repaired turn. Keep the hosts' tone: ${HOST_STYLE} Allowed citations: ${JSON.stringify(allowedIds)} (use [] if non-factual). Return {replacements:[{index,speaker:"A" or "B",text,citations:["src-1"],ttsText:optional,pauseBeforeMs:optional}]}.\nContext turns: ${JSON.stringify(snippet)}\nSources: ${JSON.stringify(compactSources)}`,
+        content: `Rewrite ONLY the turns marked needsRepair:true to fix these audit failures so every factual claim is 100% supported by upstream[].text. Flagged turns: ${JSON.stringify(editableFlagged)}. Overall issues: ${JSON.stringify(issues)}. Host A=${script.hosts.A.name}, B=${script.hosts.B.name}. Keep the exact same index and speaker for each repaired turn. ${repairGuidance} Allowed citations: ${JSON.stringify(allowedIds)} (use [] if non-factual). Return {replacements:[{index,speaker:"A" or "B",text,citations:["src-1"],ttsText:optional,pauseBeforeMs:optional}]}.${repeatNote}\nContext turns: ${JSON.stringify(snippet)}\nSources: ${JSON.stringify(compactSources)}`,
       },
     ],
-    { exclude: reservedReviewer(config), temperature: 0.25 },
+    { exclude: reservedReviewer(config), temperature: 0.1 },
   );
   const replacements = reply.data?.replacements;
   if (!Array.isArray(replacements) || !replacements.length) {

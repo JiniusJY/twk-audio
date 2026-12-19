@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 export function publicIPv4(ip) {
   if (isIP(ip) !== 4) return false;
   const [a, b, c] = ip.split('.').map(Number);
-  return !([0, 10, 127].includes(a) || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && [18, 19].includes(b)) || (a === 192 && b === 0) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113));
+  return !([0, 10, 127].includes(a) || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && [18, 19].includes(b)) || (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 192 && b === 88 && c === 99) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113));
 }
 
 const NAMED_ENTITIES = {
@@ -73,7 +73,8 @@ export function readPublicPage(raw, hops = 0) {
         autoSelectFamily: false,
         lookup: (host, options, done) =>
           dns.lookup(host, { family: 4 }, (err, address, family) => {
-            if (err || !publicIPv4(address)) return done(new Error('Private source address blocked'));
+            if (err) return done(err);
+            if (!publicIPv4(address)) return done(new Error('Private source address blocked'));
             done(null, address, family);
           }),
         headers: {
