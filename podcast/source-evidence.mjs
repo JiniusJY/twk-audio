@@ -292,7 +292,7 @@ export async function fetchBrightDataFallback(source, { apiKey = process.env.BRI
           method: 'tools/call',
           params: { name: toolName, arguments: args },
         }),
-        signal: AbortSignal.timeout(25000),
+        signal: AbortSignal.timeout(45000),
       });
       if (!res.ok) {
         diagnostics.push(`brightdata-${toolName}: HTTP ${res.status}`);
@@ -300,6 +300,14 @@ export async function fetchBrightDataFallback(source, { apiKey = process.env.BRI
         return null;
       }
       const parsed = parseBrightDataMcpBody(await res.text());
+      if (parsed?.error) {
+        diagnostics.push(`brightdata-${toolName}: ${redactToken(parsed.error.message || `error ${parsed.error.code || ''}`)}`);
+        return null;
+      }
+      if (parsed?.result?.isError) {
+        diagnostics.push(`brightdata-${toolName}: ${redactToken(parsed.result?.content?.[0]?.text || 'tool error').slice(0, 120)}`);
+        return null;
+      }
       const text = parsed?.result?.content?.[0]?.text;
       if (typeof text !== 'string' || !text.trim()) return null;
       return unwrapBrightDataText(text);
@@ -346,7 +354,7 @@ export async function fetchBrightDataFallback(source, { apiKey = process.env.BRI
   const externalUrls = extractExternalUrls(source, 3);
   for (const url of externalUrls) {
     if (upstream.length >= 2) break;
-    const inner = await callTool('scrape_as_markdown', { url });
+    const inner = await callTool('web_fetch', { url });
     const content = extractScrapedContent(inner);
     if (content) pushEntry(url, content, 300);
   }
@@ -359,7 +367,7 @@ export async function fetchBrightDataFallback(source, { apiKey = process.env.BRI
     } else {
       for (const item of items.slice(0, 2)) {
         if (upstream.length >= 2) break;
-        const inner = await callTool('scrape_as_markdown', { url: item.url });
+        const inner = await callTool('web_fetch', { url: item.url });
         const content = extractScrapedContent(inner);
         const added = content ? pushEntry(item.url, content, 300) : false;
         if (!added && item.snippet) {

@@ -911,7 +911,7 @@ test('directPlan caps upstream prompt payload while preserving full sources on r
   assert.equal(plan.plan.sources[0].upstream[0].text.length, 12000);
 });
 
-test('collectEvidence prefers Bright Data MCP scrape_as_markdown before Tavily and unwraps SSE untrusted markers', async () => {
+test('collectEvidence prefers Bright Data MCP web_fetch before Tavily and unwraps SSE untrusted markers', async () => {
   const blockedSources = [{
     id: 'src-1',
     title: 'Quantum aircraft link',
@@ -936,7 +936,7 @@ test('collectEvidence prefers Bright Data MCP scrape_as_markdown before Tavily a
         }
         assert.match(url, /^https:\/\/mcp\.brightdata\.com\/mcp\?token=bd-secret-token$/);
         assert.equal(init.headers['Mcp-Session-Id'], 'sess-123');
-        assert.equal(calls[1].body.params.name, 'scrape_as_markdown');
+        assert.equal(calls[1].body.params.name, 'web_fetch');
         const payload = JSON.stringify({
           jsonrpc: '2.0',
           id: 2,
@@ -983,7 +983,7 @@ test('collectEvidence Bright Data search_engine falls back from JSON and markdow
           return new Response('{}', { status: 200, headers: { 'mcp-session-id': 's1' } });
         }
         seenTools.push(`${body.params.name}:${body.params.arguments.url || body.params.arguments.query}`);
-        if (body.params.name === 'scrape_as_markdown' && body.params.arguments.url === 'https://blocked.example.com/ev') {
+        if (body.params.name === 'web_fetch' && body.params.arguments.url === 'https://blocked.example.com/ev') {
           return Response.json({ jsonrpc: '2.0', id: 2, result: { content: [{ text: '' }] } });
         }
         if (body.params.name === 'search_engine') {
@@ -1009,9 +1009,9 @@ test('collectEvidence Bright Data search_engine falls back from JSON and markdow
     },
   );
   assert.deepEqual(seenTools, [
-    'scrape_as_markdown:https://blocked.example.com/ev',
+    'web_fetch:https://blocked.example.com/ev',
     'search_engine:EV charging grant final rule',
-    'scrape_as_markdown:https://mirror.example.org/ev-rule',
+    'web_fetch:https://mirror.example.org/ev-rule',
   ]);
   assert.equal(res[0].upstream.length, 1);
   assert.equal(res[0].upstream[0].url, 'https://mirror.example.org/ev-rule');
@@ -1027,7 +1027,7 @@ test('collectEvidence Bright Data search_engine falls back from JSON and markdow
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(init.body);
         if (body.method === 'initialize') return new Response('{}', { status: 200 });
-        if (body.params.name === 'scrape_as_markdown' && body.params.arguments.url === 'https://blocked.example.com/ev') {
+        if (body.params.name === 'web_fetch' && body.params.arguments.url === 'https://blocked.example.com/ev') {
           return Response.json({ result: { content: [{ text: '' }] } });
         }
         if (body.params.name === 'search_engine') {
@@ -1111,4 +1111,51 @@ test('collectEvidence falls back to Tavily when Bright Data fails and redacts to
   const combined = `${logs.join(' ')} ${(caught?.diagnostics || []).join(' ')}`;
   assert.ok(!combined.includes(secretToken), 'Bright Data token leaked in diagnostics');
   assert.match(combined, /token=\*\*\*/);
+
+  // JSON-RPC error (-32601) must be recorded in diagnostics and trigger Tavily fallback.
+  const rpcLogs = [];
+  const rpcRes = await collectEvidence(
+    blockedSources,
+    async () => { throw new Error('HTTP 403'); },
+    {
+      brightDataKey: secretToken,
+      tavilyKey: 'tvly-backup',
+      log: (msg) => rpcLogs.push(msg),
+      fetchImpl: async (url, init) => {
+        if (url.startsWith('https://mcp.brightdata.com/mcp')) {
+          const body = JSON.parse(init.body);
+          if (body.method === 'initialize') return new Response('{}', { status: 200 });
+          return Response.json({ jsonrpc: '2.0', id: 2, error: { code: -32601, message: 'Unknown tool: web_fetch' } });
+        }
+        if (url === 'https://api.tavily.com/extract') {
+          return Response.json({
+            results: [{
+              url: 'https://blocked.example.com/grid',
+              raw_content: 'Utility regulators approved a major transmission grid upgrade across three regions. '.repeat(8),
+            }],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    },
+  );
+  assert.equal(rpcRes[0].upstream.length, 1);
+
+  const rpcDiagnostics = [];
+  const rpcCaught = await collectEvidence(
+    blockedSources,
+    async () => { throw new Error('HTTP 403'); },
+    {
+      brightDataKey: secretToken,
+      tavilyKey: '',
+      log: (msg) => rpcDiagnostics.push(msg),
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.method === 'initialize') return new Response('{}', { status: 200 });
+        return Response.json({ jsonrpc: '2.0', id: 2, error: { code: -32601, message: 'Unknown tool: web_fetch' } });
+      },
+    },
+  ).catch((err) => err);
+  assert.equal(rpcCaught?.sourceBlocked, true);
+  assert.match(rpcDiagnostics.join(' '), /brightdata-web_fetch: Unknown tool: web_fetch/);
 });
