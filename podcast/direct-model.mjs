@@ -4,7 +4,7 @@ export function modelConfig(env = process.env) {
   if (url.protocol !== 'https:' || url.username || url.password || url.hostname !== 'integrate.api.nvidia.com') {
     throw new Error('Direct HTTPS model endpoint required; gateway fallback disabled.');
   }
-  const models = [...new Set((env.PODCAST_MODELS || 'nvidia/nemotron-3-ultra-550b-a55b,nvidia/nemotron-3.5-super-vl-120b-a12b').split(',').map((s) => s.trim()).filter(Boolean))];
+  const models = [...new Set((env.PODCAST_MODELS || 'nvidia/nemotron-3.5-lightning-30b-a3b,qwen/qwen4-35b-a3b,nvidia/nemotron-3-ultra-550b-a55b,nvidia/nemotron-3.5-super-vl-120b-a12b').split(',').map((s) => s.trim()).filter(Boolean))];
   if (models.length < 2 || !env.NVIDIA_API_KEY) {
     throw new Error('Two independent eligible model IDs and direct API credential required.');
   }
@@ -95,7 +95,7 @@ export async function directJson(config, messages, { exclude = [], fetchImpl = f
         await response.body?.cancel();
         continue;
       }
-      if ([429, 500, 502, 503, 504].includes(response.status)) {
+      if ([404, 429, 500, 502, 503, 504].includes(response.status)) {
         await response.body?.cancel();
         break;
       }
