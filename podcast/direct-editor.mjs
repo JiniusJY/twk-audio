@@ -74,8 +74,8 @@ export function quoteMatchesText(quote, upstreamText) {
   return matchedWords / qWords.length >= 0.65 || (longQ.length > 0 && longMatched / longQ.length >= 0.6);
 }
 
-const FACTUAL_REJECTION_RE = /\b(?:contradict\w*|inaccura\w*|fabricat\w*|invent\w*|unverified|wrong|false|misstat\w*|exaggerat\w*|speculat\w*|extrapolat\w*|private\s+life|personal\s+experience|unearned\s+certainty|repeated|confused|ai\s+stock|metaphor\w*|analog\w*)/i;
-const NO_FACTUAL_CLAIM_RE = /\b(?:no\s+(?:source\s+citation\s+or\s+)?factual\s+claim|without\s+(?:a\s+)?(?:source\s+citation\s+or\s+)?factual\s+claim|no\s+factual\s+(?:content|claims|assertion|information)|not\s+a\s+factual\s+claim|non-factual)\b/i;
+const FACTUAL_REJECTION_RE = /\b(?:contradict\w*|inaccura\w*|fabricat\w*|invent\w*|unverified|ungrounded|wrong|false|misstat\w*|exaggerat\w*|speculat\w*|extrapolat\w*|unsupported\s+(?:fact|claim|figure|number|date|quote|detail|assertion|statement)|not\s+(?:in|supported\s+by)\s+(?:the\s+)?(?:source|upstream)|outside\s+(?:the\s+)?source|private\s+life|personal\s+experience|unearned\s+certainty|repeated|confused|ai\s+stock|metaphor\w*|analog\w*)/i;
+const NO_FACTUAL_CLAIM_RE = /\b(?:(?:no|without|lacks?|lacking|missing)\s+(?:any\s+|a\s+)?(?:source\s+citation\s+or\s+)?factual\s+(?:claim|claims|content|assertion|assertions|information)|not\s+a\s+factual\s+claim|non-factual|no\s+citation\s+(?:needed|required)|(?:conversational|rhetorical|host|brief)\s+(?:question|reaction|transition|opener|closer|sign-off|remark|filler|recap)|subscribe\s+break)\b/i;
 
 function isNonFactualAuditFalsePositive(auditTurn, scriptTurn) {
   if (auditTurn?.supported === true) return false;
