@@ -100,10 +100,20 @@ function validateAuditSubset(audit, indexedTurns, sources) {
     throw err;
   }
   const expectedIndices = indexedTurns.map((t) => t.index);
+  const expectedSet = new Set(expectedIndices);
+  if (Array.isArray(audit.turns)) {
+    const deduped = [];
+    const seen = new Set();
+    for (const t of audit.turns) {
+      if (!t || !expectedSet.has(t.index) || seen.has(t.index)) continue;
+      seen.add(t.index);
+      deduped.push(t);
+    }
+    audit.turns = deduped;
+  }
   if (!Array.isArray(audit.turns) || audit.turns.length !== expectedIndices.length) {
     throw new Error(`Incomplete or unsupported turn audit: expected ${expectedIndices.length} audited turns, got ${Array.isArray(audit.turns) ? audit.turns.length : 'non-array'}`);
   }
-  const expectedSet = new Set(expectedIndices);
   const seenSet = new Set(audit.turns.map((t) => t.index));
   if (seenSet.size !== expectedIndices.length || audit.turns.some((t) => !expectedSet.has(t.index))) {
     throw new Error('Incomplete or unsupported turn audit: missing or duplicate turn indices');
@@ -184,8 +194,11 @@ async function runSliceReview({ indexedTurns, reviewSources, hosts, writerModels
     : reviewSources;
   const feedbackNote = retryFeedback ? `\nPrevious audit attempt failed (${retryFeedback}). Fix this exact issue.` : '';
   const payload = { hosts, sources: scopedSources, turns: indexedTurns };
+  const reviewConfig = Array.isArray(config?.models)
+    ? { ...config, models: [...config.models].reverse() }
+    : config;
   const reply = await call(
-    config,
+    reviewConfig,
     [
       SYSTEM,
       {
@@ -499,24 +512,13 @@ export function extractIssueTurnTargets(issues, turns) {
   return [...found.values()];
 }
 
-export async function directRepairTurns({ script, sources, flaggedTurns = [], issues = [], repeatIndices = [] }, { config = modelConfig(), call = directJson } = {}) {
+export async function directRepairTurns({ script, sources, flaggedTurns = [], issues = [], repeatIndices = [], retryFeedback = '' }, { config = modelConfig(), call = directJson, chunkSize = 12 } = {}) {
   const candidates = flaggedTurns.length ? flaggedTurns : extractIssueTurnTargets(issues, script.turns);
   const editableFlagged = candidates
-    .filter((f) => Number.isInteger(f?.index) && f.index >= 0 && f.index < script.turns.length && script.turns[f.index]?.segment !== 'subscribe')
-    .slice(0, 24);
+    .filter((f) => Number.isInteger(f?.index) && f.index >= 0 && f.index < script.turns.length && script.turns[f.index]?.segment !== 'subscribe');
   if (!editableFlagged.length) {
     throw new Error('No editable flagged turns available for repair');
   }
-  const targetIndices = new Set(editableFlagged.map((f) => f.index));
-  const contextIndices = new Set();
-  for (const idx of targetIndices) {
-    if (idx - 1 >= 0) contextIndices.add(idx - 1);
-    contextIndices.add(idx);
-    if (idx + 1 < script.turns.length) contextIndices.add(idx + 1);
-  }
-  const snippet = [...contextIndices]
-    .sort((a, b) => a - b)
-    .map((index) => ({ index, ...script.turns[index], needsRepair: targetIndices.has(index) }));
   const allowedIds = sources.map((s) => s.id);
   const compactSources = sources.map(({ id, title, url, upstream }) => ({
     id,
@@ -524,72 +526,103 @@ export async function directRepairTurns({ script, sources, flaggedTurns = [], is
     url,
     upstream: upstream?.map((u) => ({ ...u, text: String(u.text || '').slice(0, 10000) })),
   }));
-  const repeatNote = Array.isArray(repeatIndices) && repeatIndices.length
-    ? ` CRITICAL: Turn indices ${JSON.stringify(repeatIndices)} failed audit in an earlier repair round. Simplify those turns drastically: state at most one short fact stated verbatim in upstream[].text, or convert the turn into a brief non-factual reaction/question with citations: [].`
+  const cleanRepaired = (s) => String(s || '').replace(/\s*\[\s*src-\d+(?:\s*,\s*src-\d+)*\s*\]/gi, '').replace(/\s+([.,!?;:])/g, '$1').replace(/\s+/g, ' ').trim();
+  const feedbackReferenced = [];
+  if (retryFeedback) {
+    for (const m of String(retryFeedback).matchAll(/\brepeats sentence from turn\s+(\d+)\b/gi)) {
+      const zeroIdx = Number(m[1]) - 1;
+      if (Number.isInteger(zeroIdx) && zeroIdx >= 0 && zeroIdx < script.turns.length) {
+        feedbackReferenced.push(zeroIdx);
+      }
+    }
+  }
+  const feedbackNote = retryFeedback
+    ? ` Previous repair attempt failed (${retryFeedback}). Fix that exact editorial error and do NOT repeat sentences from any other turn.`
     : '';
   const repairGuidance = [
     'Keep natural spoken contractions and flow smoothly with adjacent context turns, without inventing analogies, technical mechanisms, numbers, dates, timelines, predictions, or outcomes not explicitly stated in upstream[].text.',
     'Delete any unsupported detail, extrapolation, or speculation described in the flag reason: either restate ONLY the exact supported fact from upstream[].text (with the matching sourceId), or rewrite the turn as a short, natural non-factual reaction, question, or transition with citations: [].',
     'Do not add [bracket] delivery tags or verbal-tic openers ("Wait", "Hold on", "Right", "So", "Exactly").',
   ].join(' ');
-  const reply = await call(
-    config,
-    [
-      SYSTEM,
-      {
-        role: 'user',
-        content: `Rewrite ONLY the turns marked needsRepair:true to fix these audit failures so every factual claim is 100% supported by upstream[].text. Flagged turns: ${JSON.stringify(editableFlagged)}. Overall issues: ${JSON.stringify(issues)}. Host A=${script.hosts.A.name}, B=${script.hosts.B.name}. Keep the exact same index and speaker for each repaired turn. ${repairGuidance} Allowed citations: ${JSON.stringify(allowedIds)} (use [] if non-factual). Return {replacements:[{index,speaker:"A" or "B",text,citations:["src-1"],ttsText:optional,pauseBeforeMs:optional}]}.${repeatNote}\nContext turns: ${JSON.stringify(snippet)}\nSources: ${JSON.stringify(compactSources)}`,
-      },
-    ],
-    { exclude: reservedReviewer(config), temperature: 0.1 },
-  );
-  const replacements = reply.data?.replacements;
-  if (!Array.isArray(replacements) || !replacements.length) {
-    throw new Error('Invalid turn repair: replacements must be a non-empty array');
-  }
+
   const nextTurns = script.turns.map((t) => ({ ...t }));
-  const replaced = new Set();
-  for (const r of replacements) {
-    if (!targetIndices.has(r?.index) || replaced.has(r.index)) {
-      throw new Error(`Invalid turn repair: unexpected index ${r?.index}`);
+  const step = Math.max(1, Number(chunkSize) || 12);
+  let lastModel = null;
+  for (let start = 0; start < editableFlagged.length; start += step) {
+    const chunk = editableFlagged.slice(start, start + step);
+    const targetIndices = new Set(chunk.map((f) => f.index));
+    const contextIndices = new Set(feedbackReferenced);
+    for (const idx of targetIndices) {
+      if (idx - 1 >= 0) contextIndices.add(idx - 1);
+      contextIndices.add(idx);
+      if (idx + 1 < nextTurns.length) contextIndices.add(idx + 1);
     }
-    const orig = script.turns[r.index];
-    if (r.speaker !== orig.speaker) {
-      throw new Error(`Invalid turn repair: turn ${r.index} changed speaker`);
+    const snippet = [...contextIndices]
+      .sort((a, b) => a - b)
+      .map((index) => ({ index, ...nextTurns[index], needsRepair: targetIndices.has(index) }));
+    const chunkRepeats = Array.isArray(repeatIndices)
+      ? repeatIndices.filter((idx) => targetIndices.has(idx))
+      : [];
+    const repeatNote = chunkRepeats.length
+      ? ` CRITICAL: Turn indices ${JSON.stringify(chunkRepeats)} failed audit in an earlier repair round. Simplify those turns drastically: state at most one short fact stated verbatim in upstream[].text, or convert the turn into a brief non-factual reaction/question with citations: [].`
+      : '';
+    const reply = await call(
+      config,
+      [
+        SYSTEM,
+        {
+          role: 'user',
+          content: `Rewrite ONLY the turns marked needsRepair:true to fix these audit failures so every factual claim is 100% supported by upstream[].text. Flagged turns: ${JSON.stringify(chunk)}. Overall issues: ${JSON.stringify(issues)}. Host A=${script.hosts.A.name}, B=${script.hosts.B.name}. Keep the exact same index and speaker for each repaired turn. ${repairGuidance} Allowed citations: ${JSON.stringify(allowedIds)} (use [] if non-factual). Return {replacements:[{index,speaker:"A" or "B",text,citations:["src-1"],ttsText:optional,pauseBeforeMs:optional}]}.${repeatNote}${feedbackNote}\nContext turns: ${JSON.stringify(snippet)}\nSources: ${JSON.stringify(compactSources)}`,
+        },
+      ],
+      { exclude: reservedReviewer(config), temperature: 0.1 },
+    );
+    lastModel = reply.model;
+    const replacements = reply.data?.replacements;
+    if (!Array.isArray(replacements) || !replacements.length) {
+      throw new Error('Invalid turn repair: replacements must be a non-empty array');
     }
-    if (typeof r.text !== 'string' || !r.text.trim() || r.text.length > 1400) {
-      throw new Error(`Invalid turn repair: turn ${r.index} has invalid text`);
+    const replaced = new Set();
+    for (const r of replacements) {
+      if (!targetIndices.has(r?.index) || replaced.has(r.index)) {
+        throw new Error(`Invalid turn repair: unexpected index ${r?.index}`);
+      }
+      const orig = nextTurns[r.index];
+      if (r.speaker !== orig.speaker) {
+        throw new Error(`Invalid turn repair: turn ${r.index} changed speaker`);
+      }
+      if (typeof r.text !== 'string' || !r.text.trim() || r.text.length > 1400) {
+        throw new Error(`Invalid turn repair: turn ${r.index} has invalid text`);
+      }
+      if (!Array.isArray(r.citations) || r.citations.some((id) => !allowedIds.includes(id))) {
+        throw new Error(`Invalid turn repair: turn ${r.index} has invalid citations`);
+      }
+      if (r.segment !== undefined) {
+        throw new Error(`Invalid turn repair: turn ${r.index} must not set segment`);
+      }
+      if (r.ttsText != null && (typeof r.ttsText !== 'string' || r.ttsText.length > 1800)) {
+        throw new Error(`Invalid turn repair: turn ${r.index} has invalid ttsText`);
+      }
+      const cleanedText = cleanRepaired(r.text);
+      const cleanedTts = typeof r.ttsText === 'string' ? cleanRepaired(r.ttsText) : r.ttsText;
+      if (!cleanedText) {
+        throw new Error(`Invalid turn repair: turn ${r.index} has invalid text`);
+      }
+      nextTurns[r.index] = {
+        speaker: r.speaker,
+        text: cleanedText,
+        citations: r.citations,
+        ...(orig.chapter ? { chapter: orig.chapter } : {}),
+        ...(cleanedTts != null ? { ttsText: cleanedTts } : {}),
+        ...(Number.isInteger(r.pauseBeforeMs) ? { pauseBeforeMs: r.pauseBeforeMs } : {}),
+      };
+      replaced.add(r.index);
     }
-    if (!Array.isArray(r.citations) || r.citations.some((id) => !allowedIds.includes(id))) {
-      throw new Error(`Invalid turn repair: turn ${r.index} has invalid citations`);
+    if (replaced.size !== targetIndices.size) {
+      throw new Error(`Invalid turn repair: expected ${targetIndices.size} replacements, got ${replaced.size}`);
     }
-    if (r.segment !== undefined) {
-      throw new Error(`Invalid turn repair: turn ${r.index} must not set segment`);
-    }
-    if (r.ttsText != null && (typeof r.ttsText !== 'string' || r.ttsText.length > 1800)) {
-      throw new Error(`Invalid turn repair: turn ${r.index} has invalid ttsText`);
-    }
-    const cleanRepaired = (s) => String(s || '').replace(/\s*\[\s*src-\d+(?:\s*,\s*src-\d+)*\s*\]/gi, '').replace(/\s+([.,!?;:])/g, '$1').replace(/\s+/g, ' ').trim();
-    const cleanedText = cleanRepaired(r.text);
-    const cleanedTts = typeof r.ttsText === 'string' ? cleanRepaired(r.ttsText) : r.ttsText;
-    if (!cleanedText) {
-      throw new Error(`Invalid turn repair: turn ${r.index} has invalid text`);
-    }
-    const updated = {
-      speaker: r.speaker,
-      text: cleanedText,
-      citations: r.citations,
-      ...(orig.chapter ? { chapter: orig.chapter } : {}),
-      ...(cleanedTts != null ? { ttsText: cleanedTts } : {}),
-      ...(Number.isInteger(r.pauseBeforeMs) ? { pauseBeforeMs: r.pauseBeforeMs } : {}),
-    };
-    nextTurns[r.index] = updated;
-    replaced.add(r.index);
-  }
-  if (replaced.size !== targetIndices.size) {
-    throw new Error(`Invalid turn repair: expected ${targetIndices.size} replacements, got ${replaced.size}`);
   }
   const polishedTurns = trimExcessVerbalTics(nextTurns, 3);
   assertScriptQuality({ ...script, turns: polishedTurns });
-  return { model: reply.model, turns: polishedTurns };
+  return { model: lastModel, turns: polishedTurns };
 }

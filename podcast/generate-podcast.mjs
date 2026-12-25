@@ -1238,12 +1238,12 @@ async function writeEpisode(episodesRoot) {
     : await readCache(CACHE_DIR, "repaired", draftKey)
         .then((raw) => (raw ? JSON.parse(raw.toString("utf8")) : null))
         .catch(() => null);
-  if (cachedRepaired?.turns?.length === script.turns.length) {
+  if (cachedRepaired?.verified === true && cachedRepaired?.turns?.length === script.turns.length) {
     script.turns = cachedRepaired.turns;
     if (Array.isArray(cachedRepaired.writerModels)) {
       script.writerModels = [...new Set([...script.writerModels, ...cachedRepaired.writerModels])];
     }
-    log("Reused cached repaired turns.");
+    log("Reused verified cached repaired turns.");
   }
 
   let audit;
@@ -1287,6 +1287,9 @@ async function writeEpisode(episodesRoot) {
         await writeCache(CACHE_DIR, "reviews", reviewKey, JSON.stringify(audit)).catch((error) => {
           log(`Review cache write skipped: ${error.code || error.message}`);
         });
+        await writeCache(CACHE_DIR, "repaired", draftKey, JSON.stringify({ verified: true, turns: script.turns, writerModels: script.writerModels })).catch((error) => {
+          log(`Repaired script cache write skipped: ${error.code || error.message}`);
+        });
       }
       break;
     } catch (err) {
@@ -1303,14 +1306,23 @@ async function writeEpisode(episodesRoot) {
       const repeatIndices = flagged.filter((f) => (turnRepairCounts.get(f.index) || 0) >= 1).map((f) => f.index);
       for (const f of flagged) turnRepairCounts.set(f.index, (turnRepairCounts.get(f.index) || 0) + 1);
       log(`Repairing ${flagged.length} flagged turn(s) before re-review (round ${repairRound + 1}/${maxRepairRounds})...`);
+      let repairFeedback = "";
       const repaired = await withRetry(
-        () => directRepairTurns({
-          script,
-          sources: episode.sources,
-          flaggedTurns: flagged,
-          issues,
-          repeatIndices,
-        }),
+        async () => {
+          try {
+            return await directRepairTurns({
+              script,
+              sources: episode.sources,
+              flaggedTurns: flagged,
+              issues,
+              repeatIndices,
+              retryFeedback: repairFeedback,
+            });
+          } catch (repairErr) {
+            repairFeedback = String(repairErr?.message || repairErr);
+            throw repairErr;
+          }
+        },
         {
           label: "Turn repair",
           attempts: 3,
@@ -1322,9 +1334,6 @@ async function writeEpisode(episodesRoot) {
       if (repaired.model && !script.writerModels.includes(repaired.model)) {
         script.writerModels = [...script.writerModels, repaired.model];
       }
-      await writeCache(CACHE_DIR, "repaired", draftKey, JSON.stringify({ turns: script.turns, writerModels: script.writerModels })).catch((error) => {
-        log(`Repaired script cache write skipped: ${error.code || error.message}`);
-      });
     }
   }
   if (audit.ok !== true || audit.reviewedTurns !== script.turns.length || !audit.reviewerModel || script.writerModels.includes(audit.reviewerModel)) throw new Error("Independent evidence review incomplete; no audio generated");

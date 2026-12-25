@@ -1,7 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {modelConfig,directJson} from '../podcast/direct-model.mjs';
 import {publicIPv4,collectEvidence} from '../podcast/source-evidence.mjs';
-import {validateAudit,directPlan,directChapter,directReview} from '../podcast/direct-editor.mjs';
+import {validateAudit,directPlan,directChapter,directReview,directRepairTurns} from '../podcast/direct-editor.mjs';
 const config={base:'https://integrate.api.nvidia.com/v1',models:['writer','reviewer'],key:'fixture'};
 const text='Primary source confirms optional AI features and a user off switch. '.repeat(8);
 const sources=[{id:'src-1',title:'Primary source',url:'https://site/story',evidence:'Article summary',originalUrls:['https://vendor.test/launch'],upstream:[{url:'https://vendor.test/launch',text}]}];
@@ -195,4 +195,52 @@ test('directJson falls through on network errors, HTTP 522, and broken JSON bodi
  let jsonCalls=0;
  const jsonRes=await directJson(config,[],{fetchImpl:async()=>++jsonCalls===1?new Response('not-json',{status:200,headers:{'content-type':'application/json'}}):Response.json({choices:[{message:{content:'{"ok":true}'}}]})});
  assert.equal(jsonRes.model,'reviewer');assert.equal(jsonCalls,2);
+});
+
+test('directReview prioritises reserved reviewer model, validateAudit ignores extra indices, and directRepairTurns chunks with feedback',async()=>{
+ const orderedConfig={base:'https://integrate.api.nvidia.com/v1',models:['writer','fallback-writer','dedicated-reviewer'],key:'fixture'};
+ let seenModels=null;
+ await directReview(
+  {sources,turns,writerModels:['writer']},
+  {
+   config:orderedConfig,
+   call:async(c)=>{seenModels=c.models;return {model:'dedicated-reviewer',data:audit()};},
+  },
+ );
+ assert.deepEqual(seenModels,['dedicated-reviewer','fallback-writer','writer']);
+
+ const extraAudit={...audit(),turns:[...audit().turns,{index:99,supported:true,sourceIds:[],reason:'extra'}]};
+ validateAudit(extraAudit,turns,sources);
+ assert.equal(extraAudit.turns.length,turns.length);
+
+ const manyTurns=Array.from({length:16},(_,i)=>({speaker:i%2?'B':'A',text:`Unique factual point number ${i} from primary source.`,citations:['src-1']}));
+ const flagged=Array.from({length:14},(_,i)=>({index:i+2,reason:'simplify'}));
+ const prompts=[];
+ let callNum=0;
+ const repaired=await directRepairTurns(
+  {
+   script:{hosts:snapshot.hosts,turns:manyTurns},
+   sources,
+   flaggedTurns:flagged,
+   retryFeedback:'Podcast editorial review required: Turn 15: repeats sentence from turn 1',
+  },
+  {
+   config:orderedConfig,
+   chunkSize:12,
+   call:async(_c,msgs)=>{
+    callNum++;
+    const content=msgs[1].content;
+    prompts.push(content);
+    const slice=callNum===1?flagged.slice(0,12):flagged.slice(12);
+    return {
+     model:'writer',
+     data:{replacements:slice.map(({index})=>({index,speaker:manyTurns[index].speaker,text:`Repaired distinct line ${index}.`,citations:[]}))},
+    };
+   },
+  },
+ );
+ assert.equal(callNum,2);
+ assert.match(prompts[0],/repeats sentence from turn 1/);
+ assert.match(prompts[0],/"index":0/);
+ assert.equal(repaired.turns[15].text,'Repaired distinct line 15.');
 });
