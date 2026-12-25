@@ -74,6 +74,16 @@ export function quoteMatchesText(quote, upstreamText) {
   return matchedWords / qWords.length >= 0.65 || (longQ.length > 0 && longMatched / longQ.length >= 0.6);
 }
 
+const FACTUAL_REJECTION_RE = /\b(?:contradict\w*|inaccura\w*|fabricat\w*|invent\w*|unverified|wrong|false|misstat\w*|exaggerat\w*|speculat\w*|extrapolat\w*|private\s+life|personal\s+experience|unearned\s+certainty|repeated|confused|ai\s+stock|metaphor\w*|analog\w*)/i;
+const NO_FACTUAL_CLAIM_RE = /\b(?:no\s+(?:source\s+citation\s+or\s+)?factual\s+claim|without\s+(?:a\s+)?(?:source\s+citation\s+or\s+)?factual\s+claim|no\s+factual\s+(?:content|claims|assertion|information)|not\s+a\s+factual\s+claim|non-factual)\b/i;
+
+function isNonFactualAuditFalsePositive(auditTurn, scriptTurn) {
+  if (auditTurn?.supported === true) return false;
+  if (scriptTurn?.segment === 'subscribe') return true;
+  const reason = typeof auditTurn?.reason === 'string' ? auditTurn.reason : '';
+  return Boolean(reason) && NO_FACTUAL_CLAIM_RE.test(reason) && !FACTUAL_REJECTION_RE.test(reason);
+}
+
 function validateAuditSubset(audit, indexedTurns, sources) {
   if (!Array.isArray(audit?.issues)) throw new Error('Incomplete or unsupported turn audit: issues must be an array');
   if (audit.issues.length) {
@@ -92,6 +102,14 @@ function validateAuditSubset(audit, indexedTurns, sources) {
   const seenSet = new Set(audit.turns.map((t) => t.index));
   if (seenSet.size !== expectedIndices.length || audit.turns.some((t) => !expectedSet.has(t.index))) {
     throw new Error('Incomplete or unsupported turn audit: missing or duplicate turn indices');
+  }
+  const turnByIndex = new Map(indexedTurns.map((t) => [t.index, t]));
+  for (const t of audit.turns) {
+    if (isNonFactualAuditFalsePositive(t, turnByIndex.get(t.index))) {
+      t.supported = true;
+      t.sourceIds = [];
+      if (!t.reason) t.reason = 'Non-factual conversational turn';
+    }
   }
   const badTurns = audit.turns.filter((t) => t.supported !== true || !t.reason);
   if (badTurns.length) {
@@ -167,7 +185,7 @@ async function runSliceReview({ indexedTurns, reviewSources, hosts, writerModels
       SYSTEM,
       {
         role: 'user',
-        content: `Independently audit turns ${firstIdx} to ${lastIdx} (${indexedTurns.length} turns) against upstream evidence. TWK summaries are not proof. Reject repeated ideas, confused speaker/addressee, AI stock prose, hosts claiming private lives or personal experience (spouse, family, school, own devices), unsupported claims, source contradictions, and unearned certainty. Conversational questions, reactions, transitions and recaps of already-cited points are supported:true with sourceIds:[]. Flag supported:false only for genuinely unsupported or inaccurate factual claims. Allowed sourceIds: ${JSON.stringify(reviewSources.map((s) => s.id))} (never use any other ID). Every central factual claim needs a short exact consecutive quote (6-15 words, 25-120 chars, no ellipses "...") copied verbatim from source.upstream[].text in its exact original language and characters (never translate non-English text, never paraphrase) with the exact matching sourceId and upstream url. Aggregator links or irrelevant excerpts are insufficient. No unsupported claim may pass. Include EVERY index ${JSON.stringify(indices)} in "turns". For segment:"subscribe" turns, use supported:true, sourceIds:[], reason:"Fixed show subscribe break". Return {issues:[],centralClaims:[{claim,sourceId,url,quote,kind:"primary" or "original-reporting",verified:true}],turns:[{index:${firstIdx},supported:true,sourceIds:[],reason:"specific support or why clearly non-factual"}]}.${feedbackNote}\n${JSON.stringify(payload)}`,
+        content: `Independently audit turns ${firstIdx} to ${lastIdx} (${indexedTurns.length} turns) against upstream evidence. TWK summaries are not proof. Reject repeated ideas, confused speaker/addressee, AI stock prose, hosts claiming private lives or personal experience (spouse, family, school, own devices), unsupported claims, source contradictions, and unearned certainty. Conversational questions, reactions, transitions and recaps of already-cited points are supported:true with sourceIds:[]. Flag supported:false only for genuinely unsupported or inaccurate factual claims. NEVER mark a conversational question, reaction, or transition as supported:false for lacking a citation or factual claim. Allowed sourceIds: ${JSON.stringify(reviewSources.map((s) => s.id))} (never use any other ID). Every central factual claim needs a short exact consecutive quote (6-15 words, 25-120 chars, no ellipses "...") copied verbatim from source.upstream[].text in its exact original language and characters (never translate non-English text, never paraphrase) with the exact matching sourceId and upstream url. Aggregator links or irrelevant excerpts are insufficient. No unsupported claim may pass. Include EVERY index ${JSON.stringify(indices)} in "turns". For segment:"subscribe" turns, use supported:true, sourceIds:[], reason:"Fixed show subscribe break". Return {issues:[],centralClaims:[{claim,sourceId,url,quote,kind:"primary" or "original-reporting",verified:true}],turns:[{index:${firstIdx},supported:true,sourceIds:[],reason:"specific support or why clearly non-factual"}]}.${feedbackNote}\n${JSON.stringify(payload)}`,
       },
     ],
     { exclude: writerModels, temperature: retryFeedback ? 0.35 : 0.2 },

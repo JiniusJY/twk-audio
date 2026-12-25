@@ -156,3 +156,19 @@ test('directChapter honours excludeModels while preserving reserved reviewer and
  });
  assert.deepEqual(seenExclude,['reviewer']);
 });
+
+test('validateAudit ignores reviewer false-positives on non-factual questions while keeping factual rejections',()=>{
+ const a=audit();
+ a.turns[1]={index:1,supported:false,sourceIds:[],reason:'Unsupported: Question with no source citation or factual claim.'};
+ validateAudit(a,turns,sources);
+ assert.equal(a.turns[1].supported,true);
+ assert.deepEqual(a.turns[1].sourceIds,[]);
+ for(const reason of [
+  'Unsupported: Claims revenue doubled without upstream evidence',
+  'Contradicts source; no factual claim support',
+ ]){
+  const bad=audit();
+  bad.turns[1]={index:1,supported:false,sourceIds:[],reason};
+  assert.throws(()=>validateAudit(bad,turns,sources),/turn 1 unsupported/);
+ }
+});
