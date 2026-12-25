@@ -86,6 +86,11 @@ function isNonFactualAuditFalsePositive(auditTurn, scriptTurn) {
 
 function validateAuditSubset(audit, indexedTurns, sources) {
   if (!Array.isArray(audit?.issues)) throw new Error('Incomplete or unsupported turn audit: issues must be an array');
+  const realIssues = audit.issues.filter((issue) => {
+    if (typeof issue !== 'string') return true;
+    return !(NO_FACTUAL_CLAIM_RE.test(issue) && !FACTUAL_REJECTION_RE.test(issue));
+  });
+  audit.issues = realIssues;
   if (audit.issues.length) {
     const unsupportedTurns = Array.isArray(audit.turns)
       ? audit.turns.filter((t) => t.supported !== true || !t.reason).map((t) => ({ index: t.index, reason: t.reason || 'unsupported' }))

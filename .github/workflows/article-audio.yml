@@ -135,6 +135,8 @@ jobs:
     permissions:
       actions: write
     steps:
-      - run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/article-audio.yml/enable"
+      - run: |
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/article-audio.yml/enable"
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/podcast.yml/enable"
         env:
           GH_TOKEN: ${{ github.token }}

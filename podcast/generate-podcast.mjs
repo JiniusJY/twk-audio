@@ -248,21 +248,38 @@ async function resolveFfmpeg() {
   throw new Error("ffmpeg binary not found (install ffmpeg-static or system ffmpeg)");
 }
 
-function runFfmpeg(ffmpegPath, ffmpegArgs, { inputBuffer = null, captureStdout = false } = {}) {
+function runFfmpeg(ffmpegPath, ffmpegArgs, { inputBuffer = null, captureStdout = false, timeoutMs = 300_000 } = {}) {
   return new Promise((resolve, reject) => {
     const proc = spawn(ffmpegPath, ffmpegArgs, {
       stdio: [inputBuffer ? "pipe" : "ignore", captureStdout ? "pipe" : "ignore", "pipe"],
     });
     const stdoutChunks = [];
     let stderr = "";
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { proc.kill("SIGKILL"); } catch {}
+          reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`));
+        }, timeoutMs)
+      : null;
     if (captureStdout) {
       proc.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
     }
     proc.stderr.on("data", (chunk) => {
       stderr += chunk.toString();
     });
-    proc.on("error", reject);
+    proc.on("error", (err) => {
+      if (timer) clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
     proc.on("close", (code) => {
+      if (timer) clearTimeout(timer);
+      if (settled) return;
+      settled = true;
       if (code === 0) resolve(captureStdout ? Buffer.concat(stdoutChunks) : undefined);
       else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-400)}`));
     });
@@ -296,7 +313,7 @@ async function decodeAudioToFloat32(ffmpegPath, _tmpDir, _index, audioBuffer, ex
       "f32le",
       "pipe:1",
     ],
-    { inputBuffer: audioBuffer, captureStdout: true },
+    { inputBuffer: audioBuffer, captureStdout: true, timeoutMs: 60_000 },
   );
   const aligned = raw.byteOffset % 4 === 0 ? raw : Buffer.from(raw);
   return new Float32Array(aligned.buffer, aligned.byteOffset, Math.floor(aligned.byteLength / 4));
@@ -322,7 +339,7 @@ async function decodeStereoToFloat32(ffmpegPath, audioBuffer, ext = "mp3") {
       "f32le",
       "pipe:1",
     ],
-    { inputBuffer: audioBuffer, captureStdout: true },
+    { inputBuffer: audioBuffer, captureStdout: true, timeoutMs: 60_000 },
   );
   const aligned = raw.byteOffset % 4 === 0 ? raw : Buffer.from(raw);
   const interleaved = new Float32Array(aligned.buffer, aligned.byteOffset, Math.floor(aligned.byteLength / 4));
@@ -656,7 +673,9 @@ async function synthDeepgram(text, voiceModel = "aura-2-thalia-en") {
       err.retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
       throw err;
     }
-    return { audio: Buffer.from(await res.arrayBuffer()), model: voiceModel };
+    const audio = Buffer.from(await res.arrayBuffer());
+    if (audio.length < 256) throw new Error(`Deepgram TTS returned empty or truncated audio (${audio.length} bytes)`);
+    return { audio, model: voiceModel };
   }
 
   // Relay through Vercel (TWK) where DEEPGRAM_API_KEY is stored.
@@ -686,7 +705,9 @@ async function synthDeepgram(text, voiceModel = "aura-2-thalia-en") {
     err.retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
     throw err;
   }
-  return { audio: Buffer.from(await res.arrayBuffer()), model: voiceModel };
+  const audio = Buffer.from(await res.arrayBuffer());
+  if (audio.length < 256) throw new Error(`TWK Deepgram TTS proxy returned empty or truncated audio (${audio.length} bytes)`);
+  return { audio, model: voiceModel };
 }
 
 function synthDeepgramWithRetry(text, voiceModel) {
@@ -733,7 +754,9 @@ async function synthFish(text, referenceId, speed = 1.02) {
       err.fallbackable = res.status === 401 || res.status === 402 || res.status === 403 || res.status === 429;
       throw err;
     }
-    return { audio: Buffer.from(await res.arrayBuffer()), model: requestedModel };
+    const audio = Buffer.from(await res.arrayBuffer());
+    if (audio.length < 256) throw new Error(`Fish Audio returned empty or truncated audio (${audio.length} bytes)`);
+    return { audio, model: requestedModel };
   }
 
   // Relay through Vercel (TWK) where FISH_AUDIO_API_KEY is stored.
@@ -770,7 +793,9 @@ async function synthFish(text, referenceId, speed = 1.02) {
     err.fallbackable = [401, 402, 403, 429, 503].includes(res.status);
     throw err;
   }
-  return { audio: Buffer.from(await res.arrayBuffer()), model: requestedModel };
+  const audio = Buffer.from(await res.arrayBuffer());
+  if (audio.length < 256) throw new Error(`TWK Fish TTS proxy returned empty or truncated audio (${audio.length} bytes)`);
+  return { audio, model: requestedModel };
 }
 
 /**

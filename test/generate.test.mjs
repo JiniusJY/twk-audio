@@ -30,6 +30,8 @@ test("chunkSpeech splits packed sentences into model-sized chunks", () => {
 });
 
 test("trimSilence strips padded silence and keeps the signal", () => {
+  const empty = trimSilence(new Float32Array(0));
+  assert.equal(empty.length, 0);
   const signal = new Float32Array(24000);
   signal.fill(0.5, 3000, 6000); // loud section from 0.125s to 0.25s
   const trimmed = trimSilence(signal);

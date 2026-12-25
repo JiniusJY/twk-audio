@@ -177,4 +177,22 @@ test('validateAudit ignores reviewer false-positives on non-factual questions wh
   bad.turns[1]={index:1,supported:false,sourceIds:[],reason};
   assert.throws(()=>validateAudit(bad,turns,sources),/turn 1 unsupported/);
  }
+ const issueFiltered={...audit(),issues:['Conversational question lacking factual claim; no citation needed']};
+ validateAudit(issueFiltered,turns,sources);
+ assert.deepEqual(issueFiltered.issues,[]);
+ assert.throws(()=>validateAudit({...audit(),issues:['Turn 1 contradicts source']},turns,sources),/reviewer reported 1 issue/);
+});
+
+test('directJson falls through on network errors, HTTP 522, and broken JSON bodies',async()=>{
+ let netCalls=0;
+ const netRes=await directJson(config,[],{fetchImpl:async()=>{if(++netCalls===1)throw new TypeError('fetch failed');return Response.json({choices:[{message:{content:'{"ok":true}'}}]});}});
+ assert.equal(netRes.model,'reviewer');assert.equal(netCalls,2);
+
+ let cfCalls=0;
+ const cfRes=await directJson(config,[],{fetchImpl:async()=>++cfCalls===1?new Response('',{status:522}):Response.json({choices:[{message:{content:'{"ok":true}'}}]})});
+ assert.equal(cfRes.model,'reviewer');assert.equal(cfCalls,2);
+
+ let jsonCalls=0;
+ const jsonRes=await directJson(config,[],{fetchImpl:async()=>++jsonCalls===1?new Response('not-json',{status:200,headers:{'content-type':'application/json'}}):Response.json({choices:[{message:{content:'{"ok":true}'}}]})});
+ assert.equal(jsonRes.model,'reviewer');assert.equal(jsonCalls,2);
 });

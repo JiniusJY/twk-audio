@@ -61,6 +61,25 @@ export function parseModelJson(raw) {
   }
 }
 
+const TRANSIENT_NET_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+function isTransientNetworkError(error) {
+  if (!error) return false;
+  if (error.name === 'TimeoutError' || error.name === 'AbortError' || error.name === 'TypeError') return true;
+  const code = error.cause?.code || error.code;
+  return Boolean(code && TRANSIENT_NET_CODES.has(code));
+}
+
 export async function directJson(config, messages, { exclude = [], fetchImpl = fetch, temperature = 0.2, jsonMode = true } = {}) {
   const eligible = config.models.filter((m) => !exclude.includes(m));
   if (!eligible.length) throw new Error('No independent eligible reviewer; audio blocked.');
@@ -85,7 +104,7 @@ export async function directJson(config, messages, { exclude = [], fetchImpl = f
           signal: AbortSignal.timeout(210000),
         });
       } catch (error) {
-        if (error?.name === 'TimeoutError') {
+        if (isTransientNetworkError(error)) {
           lastTimeout = error;
           break;
         }
@@ -95,12 +114,19 @@ export async function directJson(config, messages, { exclude = [], fetchImpl = f
         await response.body?.cancel();
         continue;
       }
-      if ([404, 429, 500, 502, 503, 504].includes(response.status)) {
+      if (response.status === 404 || response.status === 408 || response.status === 429 || response.status >= 500) {
         await response.body?.cancel();
         break;
       }
       if (!response.ok) throw new Error(`Direct model HTTP ${response.status}; no alternate provider or paid fallback.`);
-      const data = await response.json();
+      let data;
+      try {
+        data = await response.json();
+      } catch (error) {
+        console.warn(`[direct-model] Failed reading JSON body from ${model} (${error?.message || error})`);
+        lastJsonError = new Error('Invalid model JSON; audio blocked.');
+        break;
+      }
       const raw = data.choices?.[0]?.message?.content || '';
       const parsed = parseModelJson(raw);
       if (parsed !== null) return { model, data: parsed };

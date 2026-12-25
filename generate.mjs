@@ -146,6 +146,7 @@ export function chunkSpeech(text) {
 
 /** Kokoro pads every clip with uneven silence; trim it so the gaps we add are the gaps you hear. */
 export function trimSilence(samples, threshold = 0.008) {
+  if (!samples.length) return samples;
   let start = 0;
   let end = samples.length - 1;
   while (start < end && Math.abs(samples[start]) < threshold) start++;
@@ -200,24 +201,26 @@ async function toMp3(wav, ffmpeg) {
   await mkdir(dir, { recursive: true });
   const id = `${process.pid}-${Math.random().toString(36).slice(2)}`;
   const outFile = path.join(dir, `${id}.mp3`);
-  await new Promise((resolve, reject) => {
-    // Mono speech: 48 kbps at 24 kHz is clear on phone speakers and ~0.36 MB a minute.
-    const proc = spawn(
-      ffmpeg,
-      ["-hide_banner", "-loglevel", "error", "-y", "-f", "wav", "-i", "pipe:0", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-        "-ar", String(SAMPLE_RATE), "-ac", "1", "-codec:a", "libmp3lame", "-b:a", "48k", "-compression_level", "2", outFile],
-      { stdio: ["pipe", "ignore", "pipe"] },
-    );
-    let err = "";
-    proc.stderr.on("data", (d) => (err += d));
-    proc.on("error", reject);
-    proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${err}`))));
-    proc.stdin.on("error", () => {});
-    proc.stdin.end(wav);
-  });
-  const mp3 = await readFile(outFile);
-  await rm(outFile, { force: true });
-  return mp3;
+  try {
+    await new Promise((resolve, reject) => {
+      // Mono speech: 48 kbps at 24 kHz is clear on phone speakers and ~0.36 MB a minute.
+      const proc = spawn(
+        ffmpeg,
+        ["-hide_banner", "-loglevel", "error", "-y", "-f", "wav", "-i", "pipe:0", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+          "-ar", String(SAMPLE_RATE), "-ac", "1", "-codec:a", "libmp3lame", "-b:a", "48k", "-compression_level", "2", outFile],
+        { stdio: ["pipe", "ignore", "pipe"] },
+      );
+      let err = "";
+      proc.stderr.on("data", (d) => (err += d));
+      proc.on("error", reject);
+      proc.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${err}`))));
+      proc.stdin.on("error", () => {});
+      proc.stdin.end(wav);
+    });
+    return await readFile(outFile);
+  } finally {
+    await rm(outFile, { force: true });
+  }
 }
 
 async function loadModel() {
@@ -231,7 +234,7 @@ async function loadModel() {
 }
 
 async function speak(tts, text) {
-  const normalized = normalizeForSpeech(text).replace(/\[[^\]]{1,32}\]\s*/g, "").replace(/\s+/g, " ").trim();
+  const normalized = normalizeForSpeech(text).replace(/\[[^\]]{1,32}\]\s*/g, "").replace(/[^\S\n]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
   const paragraphs = chunkSpeech(normalized);
   const out = [];
   for (let pi = 0; pi < paragraphs.length; pi++) {
@@ -255,10 +258,11 @@ async function uploadStory(story, mp3, seconds) {
       signal: AbortSignal.timeout(120_000),
     });
     if (!put.ok) {
-      const err = new Error(`Upload failed ${put.status}: ${(await put.text()).slice(0, 200)}`);
+      const err = new Error(`Upload failed ${put.status}: ${(await put.text().catch(() => "")).slice(0, 200)}`);
       err.status = put.status;
       throw err;
     }
+    await put.body?.cancel().catch(() => {});
   }, { label: `upload ${story.slug}` });
   await api("POST", {
     action: "complete",
