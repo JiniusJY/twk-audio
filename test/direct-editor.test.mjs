@@ -10,7 +10,7 @@ const claims=[{claim:'Optional AI',sourceId:'src-1',url:'https://vendor.test/lau
 const audit=()=>({issues:[],centralClaims:claims,turns:turns.map((_,index)=>({index,supported:true,sourceIds:['src-1'],reason:'Grounded question'}))});
 const snapshot={slug:'ep-test',episodeNumber:1,title:'Test',hosts:{A:{name:'Jade'},B:{name:'Alok'}},sources,subscribeTurns:[{speaker:'A',text:'Subscribe to this show.',segment:'subscribe',citations:[]}]};
 test('chosen NIM path has no gateway or implicit provider fallback',()=>{
- assert.deepEqual(modelConfig({NVIDIA_API_KEY:'fixture'}).models,['nvidia/nemotron-3.5-lightning-30b-a3b','qwen/qwen4-35b-a3b','nvidia/nemotron-3-ultra-550b-a55b','nvidia/nemotron-3.5-super-vl-120b-a12b']);
+ assert.deepEqual(modelConfig({NVIDIA_API_KEY:'fixture'}).models,['nvidia/nemotron-3-ultra-550b-a55b','qwen/qwen4-35b-a3b','nvidia/nemotron-3.5-lightning-30b-a3b','nvidia/nemotron-3.5-super-vl-120b-a12b']);
  assert.throws(()=>modelConfig({NVIDIA_API_KEY:'fixture',PODCAST_MODEL_BASE_URL:'https://ai-gateway.vercel.sh/v1'}));
  assert.throws(()=>modelConfig({}));
 });
@@ -138,4 +138,21 @@ test('directReview converts persistent central-claim failures into repairable au
  assert.equal(calls,3);
  assert.ok(rejectedErr?.auditFailure);
  assert.deepEqual(rejectedErr.auditFailure.unsupportedTurns.map((t)=>t.index),[1]);
+});
+
+test('directChapter honours excludeModels while preserving reserved reviewer and preventing starvation',async()=>{
+ const threeConfig={base:'https://integrate.api.nvidia.com/v1',models:['writer-1','writer-2','reviewer'],key:'fixture'};
+ const outline={title:'A launch',description:'Grounded update',targetMinutes:8,chapters:[{title:'AI features',brief:'Explain controls',sourceIds:['src-1']},{title:'Limits',brief:'Check availability',sourceIds:['src-1']}]};
+ const plan=await directPlan(snapshot,10,{config:threeConfig,collect:async()=>sources,call:async()=>({model:'writer-1',data:outline})});
+ let seenExclude=[];
+ await directChapter({plan:plan.plan,index:0,part:0,previous:'',excludeModels:['writer-1']},{
+  config:threeConfig,
+  call:async(_c,_m,opts)=>{seenExclude=opts.exclude;return {model:'writer-2',data:{turns}};}
+ });
+ assert.deepEqual(seenExclude,['reviewer','writer-1']);
+ await directChapter({plan:plan.plan,index:0,part:0,previous:'',excludeModels:['writer-1','writer-2']},{
+  config:threeConfig,
+  call:async(_c,_m,opts)=>{seenExclude=opts.exclude;return {model:'writer-1',data:{turns}};}
+ });
+ assert.deepEqual(seenExclude,['reviewer']);
 });

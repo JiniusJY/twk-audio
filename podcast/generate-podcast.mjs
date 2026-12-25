@@ -958,6 +958,45 @@ function fetchDraft(baseUrl, secret, slugPath, body, { attempts = 3, retryWriter
   });
 }
 
+function normalizeEditorialSentence(sentence) {
+  return String(sentence || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function stripEchoedPrefixTurns(completedTurns, candidateTurns) {
+  const seen = new Set();
+  for (const turn of completedTurns || []) {
+    if (!turn || turn.segment === "subscribe") continue;
+    for (const sentence of String(turn.text || "").split(/[.!?]+/)) {
+      const key = normalizeEditorialSentence(sentence);
+      const words = key ? key.split(" ") : [];
+      if (words.length >= 12 && new Set(words).size >= 6) seen.add(key);
+    }
+  }
+  if (!seen.size || !Array.isArray(candidateTurns) || !candidateTurns.length) return candidateTurns;
+
+  let dropCount = 0;
+  for (const turn of candidateTurns) {
+    if (!turn || turn.segment === "subscribe") break;
+    const isEcho = String(turn.text || "")
+      .split(/[.!?]+/)
+      .some((sentence) => {
+        const key = normalizeEditorialSentence(sentence);
+        const words = key ? key.split(" ") : [];
+        return words.length >= 12 && new Set(words).size >= 6 && seen.has(key);
+      });
+    if (!isEcho) break;
+    dropCount++;
+  }
+  if (dropCount > 0 && candidateTurns.length - dropCount >= 4) {
+    return candidateTurns.slice(dropCount);
+  }
+  return candidateTurns;
+}
+
 export async function draftSceneWithRetry({
   episode,
   completedTurns,
@@ -967,17 +1006,31 @@ export async function draftSceneWithRetry({
   attempts = 6,
 }) {
   const failures = [];
+  const modelFailures = new Map();
+  const excludedModels = new Set(Array.isArray(chapterRequest?.excludeModels) ? chapterRequest.excludeModels : []);
   return withRetry(
     async () => {
-      const request = failures.length ? { ...chapterRequest, retryFeedback: failures.join("; ") } : chapterRequest;
+      const request = {
+        ...chapterRequest,
+        ...(failures.length ? { retryFeedback: failures.join("; ") } : {}),
+        ...(excludedModels.size ? { excludeModels: [...excludedModels] } : {}),
+      };
+      let lastModel = null;
       try {
         const candidate = await draftFn(request);
-        const combined = trimExcessVerbalTics([...completedTurns, ...candidate.turns], 3);
+        lastModel = candidate?.model || null;
+        const dedupedTurns = stripEchoedPrefixTurns(completedTurns, candidate.turns);
+        const combined = trimExcessVerbalTics([...completedTurns, ...dedupedTurns], 3);
         const polishedCandidate = { ...candidate, turns: combined.slice(completedTurns.length) };
         assertScriptQuality({ ...episode, turns: combined });
         return polishedCandidate;
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
+        if (lastModel && /Podcast editorial review required/i.test(msg)) {
+          const count = (modelFailures.get(lastModel) || 0) + 1;
+          modelFailures.set(lastModel, count);
+          if (count >= 2) excludedModels.add(lastModel);
+        }
         if (!failures.includes(msg)) {
           failures.push(msg);
           if (failures.length > 2) failures.shift();

@@ -371,7 +371,11 @@ export function trimExcessVerbalTics(turns, maxPerOpener = 3) {
 }
 
 export async function directChapter(input, { config = modelConfig(), call = directJson } = {}) {
-  const { plan, index, part, previous, retryFeedback } = input;
+  const { plan, index, part, previous, retryFeedback, excludeModels } = input;
+  const reserved = reservedReviewer(config);
+  const requestedExclusions = [...new Set([...reserved, ...(Array.isArray(excludeModels) ? excludeModels : [])])];
+  const hasRemainingWriter = config.models.some((m) => !requestedExclusions.includes(m));
+  const excludedModels = hasRemainingWriter ? requestedExclusions : reserved;
   const chapter = plan.chapters[index];
   const feedbackNote = retryFeedback ? `\nPrevious attempt was rejected (${retryFeedback}). Fix this issue completely and do not repeat any sentence from earlier turns.` : '';
   const priorBlock = previous ? `\n=== ALREADY SPOKEN DIALOGUE (FOR CONTEXT ONLY — NEVER COPY, REPLAY, OR REPEAT THESE LINES) ===\n${previous}\n=== END OF ALREADY SPOKEN DIALOGUE ===\nWrite ONLY NEW turns continuing directly after the last spoken line above.` : '';
@@ -404,7 +408,7 @@ export async function directChapter(input, { config = modelConfig(), call = dire
         content: `Write ONLY the NEW turns for half ${part + 1} of chapter ${index + 1} ("${chapter.title}"): ${JSON.stringify(chapter)}. Other chapters: ${JSON.stringify(plan.chapters)}. Host A=${plan.hosts.A.name}, B=${plan.hosts.B.name}. Preserve identities. Answer any pending question as the OTHER host. Never re-emit or paraphrase earlier turns, restart introductions, address your own name, put [src-1] citations inside spoken text, or invent personal experience. Speak simply with contractions. No generic AI phrases or manufactured debate. Voice and humour rules: ${HOST_STYLE} Write 6 to 12 alternating turns (strictly at least 4 turns). Allowed citation IDs for this chapter: ${JSON.stringify(chapter.sourceIds)} (put them in the "citations" array only, never inside "text"; use [] for non-factual turns). Word target is a ceiling, not a quota, maximum ${Math.round((plan.targetMinutes * 145) / plan.chapters.length / 2 * 1.15)} words. Return {turns:[{speaker:"A" or "B",text,citations:["src-1"],ttsText:optional pronunciation only,pauseBeforeMs:optional integer -180 to 1500 (negative for quick overlap)}]}. Cite every consequential fact. Every number, date, technical mechanism, and consequence must appear explicitly in upstream[].text — never extrapolate unstated mechanisms, timelines, or predictions; frame unknowns as open questions. ${sceneArcRule}${feedbackNote}${priorBlock}\nSources:${JSON.stringify(chapterSources)}`,
       },
     ],
-    { exclude: reservedReviewer(config), temperature: retryFeedback ? 0.5 : 0.3 },
+    { exclude: excludedModels, temperature: retryFeedback ? 0.5 : 0.3 },
   );
   const rawTurns = reply.data?.turns;
   if (!Array.isArray(rawTurns)) throw new Error('Invalid dialogue scene: turns must be an array');

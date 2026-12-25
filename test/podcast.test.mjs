@@ -20,6 +20,7 @@ import {
   withRetry,
   mapWithConcurrency,
   draftSceneWithRetry,
+  stripEchoedPrefixTurns,
   PINNED_FISH_VOICES,
   DEFAULT_VOICES,
   resolvePinnedFishVoice,
@@ -240,6 +241,52 @@ test("draftSceneWithRetry retries cross-scene repetition and forwards feedback",
   assert.equal(seenFeedback[0], null);
   assert.match(seenFeedback[1], /repeats sentence from turn 1/);
   assert.equal(result.turns[0].text, "Fresh follow-up point with completely new wording and details.");
+});
+
+test("stripEchoedPrefixTurns drops verbatim echoed leading turns when 4+ fresh turns remain", () => {
+  const repeatedA = "This specific benchmark claim is confirmed by two separate engineering reports from the vendor.";
+  const repeatedB = "The updated cluster firmware reduces tail latency during peak regional failover testing windows.";
+  const fresh = Array.from({ length: 4 }, (_, i) => ({
+    speaker: i % 2 ? "B" : "A",
+    text: `Brand new point ${i + 1} covering fresh operational impacts and verified telemetry results.`,
+  }));
+  const stripped = stripEchoedPrefixTurns(
+    [{ speaker: "A", text: repeatedA }, { speaker: "B", text: repeatedB }],
+    [{ speaker: "A", text: repeatedA }, { speaker: "B", text: repeatedB }, ...fresh],
+  );
+  assert.equal(stripped.length, 4);
+  assert.deepEqual(stripped, fresh);
+  const kept = stripEchoedPrefixTurns(
+    [{ speaker: "A", text: repeatedA }],
+    [{ speaker: "A", text: repeatedA }, ...fresh.slice(0, 3)],
+  );
+  assert.equal(kept.length, 4);
+});
+
+test("draftSceneWithRetry excludes a model after 2 consecutive editorial failures", async () => {
+  const episode = { hosts: { A: { name: "Jade Chen" }, B: { name: "Alok Nair" } } };
+  const seenExcludes = [];
+  let calls = 0;
+  const result = await draftSceneWithRetry({
+    episode,
+    completedTurns: [],
+    chapterRequest: { index: 0, part: 1 },
+    label: "Chapter 1 scene 2",
+    attempts: 4,
+    draftFn: async (req) => {
+      calls++;
+      seenExcludes.push(req.excludeModels || []);
+      if (calls <= 2) {
+        return { model: "bad-model", words: 8, turns: [{ speaker: "A", text: "Let's dive in to the details now." }] };
+      }
+      return { model: "good-model", words: 12, turns: [{ speaker: "A", text: "Here is the verified figure straight from the filing." }] };
+    },
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(seenExcludes[0], []);
+  assert.deepEqual(seenExcludes[1], []);
+  assert.deepEqual(seenExcludes[2], ["bad-model"]);
+  assert.equal(result.model, "good-model");
 });
 
 
